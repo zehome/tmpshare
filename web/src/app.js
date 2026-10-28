@@ -214,7 +214,7 @@ function App() {
         <span><span class="dot"></span>session active</span>
       </div>
       <div class="right">
-        ${authMode === 'authed' && html`<button class="btn-danger" onClick=${clearToken}>déconnexion</button>`}
+        <button class="btn-danger" onClick=${clearToken}>déconnexion</button>
       </div>
     </div>
 
@@ -345,7 +345,7 @@ function ServerFileItem({ f, copy, onDelete }) {
 }
 
 function UploadItem({ u, copy }) {
-  const marker = STATUS_MARKER[u.status] || '··';
+  const marker = STATUS_MARKER[u.status];
   const pct = (u.progress * 100).toFixed(1);
   const named = u.urlNamed || u.url;
 

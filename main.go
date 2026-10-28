@@ -32,7 +32,7 @@ import (
 
 var windowsDeviceFiles = func() map[string]bool {
 	m := map[string]bool{"CON": true, "PRN": true, "AUX": true, "NUL": true}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		m[fmt.Sprintf("COM%d", i)] = true
 		m[fmt.Sprintf("LPT%d", i)] = true
 	}
@@ -133,12 +133,12 @@ func main() {
 	listen := envOr("LISTEN", ":8080")
 	uploadToken = os.Getenv("UPLOAD_TOKEN")
 	if uploadToken == "" {
-		log.Fatal("UPLOAD_TOKEN est obligatoire")
+		log.Fatal("UPLOAD_TOKEN is required")
 	}
 
 	d, err := time.ParseDuration(envOr("DEFAULT_EXPIRES", "168h"))
 	if err != nil {
-		log.Fatalf("DEFAULT_EXPIRES invalide: %v", err)
+		log.Fatalf("invalid DEFAULT_EXPIRES: %v", err)
 	}
 	defaultExpires = d
 
@@ -151,7 +151,7 @@ func main() {
 
 	tlsListen = os.Getenv("TLS_LISTEN")
 	if d := os.Getenv("TLS_DOMAINS"); d != "" {
-		for _, s := range strings.Split(d, ",") {
+		for s := range strings.SplitSeq(d, ",") {
 			if s = strings.TrimSpace(s); s != "" {
 				tlsDomains = append(tlsDomains, s)
 			}
@@ -172,7 +172,7 @@ func main() {
 	behindProxy = tlsListen == ""
 
 	if err := os.MkdirAll(tusDir, 0o755); err != nil {
-		log.Fatalf("création %s: %v", tusDir, err)
+		log.Fatalf("create %s: %v", tusDir, err)
 	}
 
 	tusH, err := setupTus()
@@ -208,10 +208,10 @@ func main() {
 
 	if tlsListen != "" {
 		if len(tlsDomains) == 0 {
-			log.Fatal("TLS_LISTEN défini mais TLS_DOMAINS manquant (liste de domaines autorisés pour autocert)")
+			log.Fatal("TLS_LISTEN is set but TLS_DOMAINS is missing (autocert needs the list of allowed domains)")
 		}
 		if err := os.MkdirAll(tlsCacheDir, 0o700); err != nil {
-			log.Fatalf("création %s: %v", tlsCacheDir, err)
+			log.Fatalf("create %s: %v", tlsCacheDir, err)
 		}
 		serveTLS(securityHeaders(mux), listen)
 		return
@@ -222,7 +222,7 @@ func main() {
 		Handler:           accessLogger(securityHeaders(mux), "http"),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
-	log.Printf("tmpshare en écoute sur %s — data=%s base=%s default-expires=%s",
+	log.Printf("tmpshare listening on %s, data=%s base=%s default-expires=%s",
 		listen, dataDir, baseURL, defaultExpires)
 	log.Fatal(srv.ListenAndServe())
 }
@@ -241,7 +241,6 @@ func serveTLS(mux http.Handler, listen string) {
 
 	tlsCfg := m.TLSConfig()
 	tlsCfg.MinVersion = tls.VersionTLS12
-	tlsCfg.NextProtos = append([]string{"h2", "http/1.1"}, tlsCfg.NextProtos...)
 
 	var tlsHandler http.Handler = mux
 	if http3Enabled && tlsRedirectPort != "" {
@@ -266,7 +265,7 @@ func serveTLS(mux http.Handler, listen string) {
 		log.Fatalf("plain http listen %s: %v", plainSrv.Addr, err)
 	}
 	go func() {
-		log.Printf("tmpshare HTTP redirect→HTTPS (+ACME HTTP-01) sur %s", listen)
+		log.Printf("tmpshare HTTP to HTTPS redirect (and ACME HTTP-01) on %s", listen)
 		if err := plainSrv.Serve(plainLn); err != nil {
 			log.Fatalf("plain http: %v", err)
 		}
@@ -281,14 +280,14 @@ func serveTLS(mux http.Handler, listen string) {
 			TLSConfig: http3.ConfigureTLSConfig(tlsCfg),
 		}
 		go func() {
-			log.Printf("tmpshare HTTP/3 (QUIC) sur %s/udp", tlsListen)
+			log.Printf("tmpshare HTTP/3 (QUIC) on %s/udp", tlsListen)
 			if err := h3.ListenAndServe(); err != nil {
 				log.Printf("http3: %v", err)
 			}
 		}()
 	}
 
-	log.Printf("tmpshare HTTPS sur %s — domaines=%v http3=%v", tlsListen, tlsDomains, http3Enabled)
+	log.Printf("tmpshare HTTPS on %s, domains=%v http3=%v", tlsListen, tlsDomains, http3Enabled)
 	log.Fatal(tlsSrv.ListenAndServeTLS("", ""))
 }
 
@@ -381,7 +380,6 @@ func (w *logResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-
 func root(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	switch {
@@ -463,13 +461,13 @@ func upload(w http.ResponseWriter, r *http.Request) {
 	}
 	name := sanitizeName(strings.TrimPrefix(r.URL.Path, "/u/"))
 	if name == "" {
-		http.Error(w, "nom de fichier manquant — utilise PUT /u/{nom}", http.StatusBadRequest)
+		http.Error(w, "missing file name, use PUT /u/{name}", http.StatusBadRequest)
 		return
 	}
 
 	expires, err := parseExpires(r.URL.Query().Get("expires"))
 	if err != nil {
-		http.Error(w, "expires invalide: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "invalid expires: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -506,7 +504,7 @@ func uploadMultipart(w http.ResponseWriter, r *http.Request) {
 	}
 	f, fh, err := r.FormFile("file")
 	if err != nil {
-		http.Error(w, "champ 'file' manquant", http.StatusBadRequest)
+		http.Error(w, "missing 'file' field", http.StatusBadRequest)
 		return
 	}
 	defer f.Close()
@@ -517,12 +515,12 @@ func uploadMultipart(w http.ResponseWriter, r *http.Request) {
 	}
 	name = sanitizeName(name)
 	if name == "" {
-		http.Error(w, "nom de fichier vide", http.StatusBadRequest)
+		http.Error(w, "empty file name", http.StatusBadRequest)
 		return
 	}
 	expires, err := parseExpires(r.FormValue("expires"))
 	if err != nil {
-		http.Error(w, "expires invalide: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "invalid expires: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	ct := fh.Header.Get("Content-Type")
@@ -629,14 +627,14 @@ func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
 func finalize(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/finalize/")
 	if id == "" || strings.ContainsAny(id, "/\\.") {
-		http.Error(w, "id invalide", http.StatusBadRequest)
+		http.Error(w, "invalid id", http.StatusBadRequest)
 		return
 	}
 	mapPath := filepath.Join(tusDir, "done_"+id+".json")
 	b, err := os.ReadFile(mapPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "pas encore prêt", http.StatusNotFound)
+			http.Error(w, "not ready yet", http.StatusNotFound)
 			return
 		}
 		internalError(w, err)
@@ -646,7 +644,6 @@ func finalize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(b)
 }
-
 
 func store(name, contentType string, body io.Reader, expires time.Duration) (*uploadResponse, error) {
 	mu.Lock()
@@ -691,7 +688,6 @@ func store(name, contentType string, body io.Reader, expires time.Duration) (*up
 		ExpiresAt: m.ExpiresAt,
 	}, nil
 }
-
 
 func download(w http.ResponseWriter, r *http.Request, key string) {
 	m, err := readMeta(key)
@@ -774,7 +770,6 @@ func urlEncode(s string) string {
 	return b.String()
 }
 
-
 func list(w http.ResponseWriter, _ *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -835,7 +830,6 @@ func apiDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key})
 }
 
-
 func janitor() {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -868,7 +862,7 @@ func sweep() {
 			if err := purgeUnlocked(key); err != nil {
 				log.Printf("janitor purge %s: %v", key, err)
 			} else {
-				log.Printf("janitor: %s (%s) expiré, supprimé", key, m.Name)
+				log.Printf("janitor: %s (%s) expired, deleted", key, m.Name)
 			}
 		}
 	}
@@ -899,7 +893,7 @@ func purge(key string) error {
 
 func purgeUnlocked(key string) error {
 	if !validKey(key) {
-		return errors.New("clé invalide")
+		return errors.New("invalid key")
 	}
 	dataErr := os.Remove(filepath.Join(dataDir, key))
 	metaErr := os.Remove(filepath.Join(dataDir, key+".meta.json"))
@@ -911,7 +905,6 @@ func purgeUnlocked(key string) error {
 	}
 	return nil
 }
-
 
 func writeMeta(key string, m meta) error {
 	b, err := json.MarshalIndent(m, "", "  ")
@@ -937,7 +930,6 @@ func readMetaUnlocked(key string) (meta, error) {
 	return m, err
 }
 
-
 func parseExpires(s string) (time.Duration, error) {
 	if s == "" {
 		return defaultExpires, nil
@@ -947,7 +939,7 @@ func parseExpires(s string) (time.Duration, error) {
 		return 0, err
 	}
 	if d <= 0 {
-		return 0, errors.New("doit être > 0")
+		return 0, errors.New("must be greater than 0")
 	}
 	return d, nil
 }
@@ -1015,4 +1007,3 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
 }
-
