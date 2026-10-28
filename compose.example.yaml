@@ -11,6 +11,7 @@ services:
       # OIDC_ISSUER_URL: https://sso.example.com/realms/example
       # OIDC_CLIENT_ID: tmpshare
       # OIDC_CLIENT_SECRET: "xxx"
+      # OIDC_USER_VALUES: tmpshare-users
       # OIDC_ADMIN_VALUES: tmpshare-admins
     ports:
       - 444:444/tcp

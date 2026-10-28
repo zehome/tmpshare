@@ -35,6 +35,22 @@ function fmtTime(d) {
 
 const authHeaders = (token) => (token ? { 'X-Auth-Token': token } : {});
 
+const VISIBILITIES = [
+  ['public', 'Public · lien'],
+  ['users', 'Utilisateurs'],
+  ['private', 'Moi seulement'],
+];
+const VISIBILITY_LABEL = Object.fromEntries(VISIBILITIES);
+
+function VisibilitySelect({ value, onChange, small }) {
+  return html`
+    <select class=${'input' + (small ? ' small' : '')} value=${value}
+            onChange=${e => onChange(e.target.value)}>
+      ${VISIBILITIES.map(([v, label]) => html`<option value=${v}>${label}</option>`)}
+    </select>
+  `;
+}
+
 const LOGIN_ERRORS = {
   forbidden: 'Votre compte n\'a pas les droits requis pour tmpshare',
   failed: 'Échec de la connexion SSO',
@@ -50,6 +66,9 @@ function App() {
   const [authMethods, setAuthMethods] = useState([]);
   const [sessionMethod, setSessionMethod] = useState('');
   const [user, setUser]           = useState('');
+  const [isAdmin, setIsAdmin]     = useState(false);
+  const [visibility, setVisibility] = useState('public');
+  const [showAll, setShowAll]     = useState(false);
   const [loginError]              = useState(() => {
     const params = new URLSearchParams(location.search);
     return params.get('login_error') || params.get('state');
@@ -63,6 +82,14 @@ function App() {
   const fileInputRef = useRef(null);
   const toastTimer   = useRef(null);
 
+  const applySession = (data) => {
+    setSessionMethod(data.method);
+    setUser(data.user || '');
+    setIsAdmin(!!data.admin);
+    setVisibility(data.default_visibility || 'public');
+    setAuthMode('authed');
+  };
+
   useEffect(() => {
     if (loginError) history.replaceState(null, '', location.pathname);
     fetch('/auth', { headers: authHeaders(token) })
@@ -75,9 +102,7 @@ function App() {
           return;
         }
         if (!r.ok) throw new Error('HTTP ' + r.status);
-        setSessionMethod(data.method);
-        setUser(data.user || '');
-        setAuthMode('authed');
+        applySession(data);
       })
       .catch(() => setAuthMode('no-token'));
   }, []);
@@ -132,6 +157,21 @@ function App() {
     }
   };
 
+  const changeVisibility = async (key, value) => {
+    try {
+      const r = await fetch('/api/' + encodeURIComponent(key), {
+        method: 'PATCH',
+        headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ visibility: value }),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      setFiles(fs => fs.map(f => f.key === key ? { ...f, visibility: value } : f));
+      showToast('Visibilité · ' + VISIBILITY_LABEL[value]);
+    } catch (_) {
+      showToast('Erreur visibilité');
+    }
+  };
+
   const saveToken = async () => {
     const t = draftToken.trim();
     if (!t) return;
@@ -142,8 +182,7 @@ function App() {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       localStorage.setItem(TOKEN_KEY, t);
       setToken(t);
-      setSessionMethod('token');
-      setAuthMode('authed');
+      applySession(await r.json());
       setDraft(''); setAuthState('idle');
     } catch (_) { setAuthState('bad'); }
   };
@@ -167,6 +206,7 @@ function App() {
     const id = Math.random().toString(36).slice(2, 10);
     const meta = { filename: file.name, filetype: file.type || 'application/octet-stream' };
     if (expires.trim()) meta.expires = expires.trim();
+    meta.visibility = visibility;
 
     const upd = (patch) => setUploads(u => u.map(x => x.id === id ? { ...x, ...patch } : x));
     const startedAt = Date.now();
@@ -175,7 +215,7 @@ function App() {
       id, name: file.name, size: file.size,
       progress: 0, sent: 0, speed: 0, eta: Infinity,
       status: 'uploading', url: null, urlNamed: null, key: null,
-      expiresAt: null, err: null,
+      expiresAt: null, err: null, visibility,
     }, ...u]);
 
     const upload = new tus.Upload(file, {
@@ -235,11 +275,12 @@ function App() {
   const active = uploads.filter(u => u.status === 'uploading').length;
   const done   = uploads.filter(u => u.status === 'done').length;
   const failed = uploads.filter(u => u.status === 'error').length;
+  const shown  = files.filter(f => showAll || f.mine);
 
   return html`
     <div class="topbar">
       <div class="left">
-        <span><span class="dot"></span>session active${user ? ' · ' + user : ''}</span>
+        <span><span class="dot"></span>session active${user ? ' · ' + user : ''}${isAdmin ? ' · admin' : ''}</span>
       </div>
       <div class="right">
         <button class="btn-danger" onClick=${logout}>déconnexion</button>
@@ -269,6 +310,10 @@ function App() {
                onInput=${e => setExpires(e.target.value)} />
         <div class="help">vide = défaut serveur (<code>168h</code> · 1 semaine)</div>
       </div>
+      <div class="opts">
+        <div class="label">accès au lien</div>
+        <${VisibilitySelect} value=${visibility} onChange=${setVisibility} />
+      </div>
     </div>
 
     <div class="section-head">
@@ -285,7 +330,13 @@ function App() {
     <div class="section-head">
       <h2>Fichiers</h2>
       <span class="count">
-        ${filesLoading ? 'chargement…' : files.length + ' fichier' + (files.length > 1 ? 's' : '')}
+        ${isAdmin && html`
+          <span class="filter">
+            <button class=${'btn-ghost' + (showAll ? '' : ' active')} onClick=${() => setShowAll(false)}>mes fichiers</button>
+            <button class=${'btn-ghost' + (showAll ? ' active' : '')} onClick=${() => setShowAll(true)}>tous</button>
+          </span>
+        `}
+        ${filesLoading ? 'chargement…' : shown.length + ' fichier' + (shown.length > 1 ? 's' : '')}
         ${' '}
         <button class="btn-ghost" onClick=${loadFiles} disabled=${filesLoading}
                 style="margin-left:10px; padding:4px 10px; font-size:10px;">↻ rafraîchir</button>
@@ -294,9 +345,10 @@ function App() {
 
     ${filesErr && html`<div class="err-text">${filesErr}</div>`}
 
-    ${!filesLoading && !filesErr && files.length === 0
+    ${!filesLoading && !filesErr && shown.length === 0
       ? html`<div class="empty">aucun fichier sur le serveur</div>`
-      : files.map(f => html`<${ServerFileItem} key=${f.key} f=${f} copy=${copy}
+      : shown.map(f => html`<${ServerFileItem} key=${f.key} f=${f} copy=${copy} showOwner=${isAdmin}
+                                                onVisibility=${v => changeVisibility(f.key, v)}
                                                 onDelete=${() => deleteFile(f.key, f.name)} />`)}
 
     ${toast && html`<div class="toast">${toast}</div>`}
@@ -358,7 +410,7 @@ function UrlRow({ label, url, copyLabel, copy }) {
   `;
 }
 
-function ServerFileItem({ f, copy, onDelete }) {
+function ServerFileItem({ f, copy, showOwner, onVisibility, onDelete }) {
   const named = f.url_named || f.url;
   return html`
     <div class="item">
@@ -377,6 +429,10 @@ function ServerFileItem({ f, copy, onDelete }) {
         <div class="stat"><span class="k">créé</span><span class="v">${fmtTime(f.created_at)}</span></div>
         <div class="stat"><span class="k">expire</span><span class="v ok">${fmtTime(f.expires_at)}</span></div>
         <div class="stat"><span class="k">clé</span><span class="v">${f.key}</span></div>
+        ${showOwner && html`<div class="stat"><span class="k">propriétaire</span><span class="v">${f.owner_name || '—'}</span></div>`}
+        <div class="stat"><span class="k">accès</span>
+          <${VisibilitySelect} small value=${f.visibility} onChange=${onVisibility} />
+        </div>
       </div>
     </div>
   `;
@@ -413,6 +469,7 @@ function UploadItem({ u, copy }) {
         <div class="done-meta stats">
           <div class="stat"><span class="k">expire</span><span class="v ok">${fmtTime(u.expiresAt)}</span></div>
           <div class="stat"><span class="k">clé</span><span class="v">${u.key}</span></div>
+          <div class="stat"><span class="k">accès</span><span class="v">${VISIBILITY_LABEL[u.visibility]}</span></div>
         </div>
       `}
 

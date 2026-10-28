@@ -180,19 +180,21 @@
   }
 
   /* ─── Inputs ─── */
-  input.input {
+  input.input, select.input {
     width: 100%; padding: 12px 14px;
     background: var(--bg-elev); color: var(--text);
     border: 1px solid var(--border);
     font-family: 'IBM Plex Mono', monospace; font-size: 14px;
     transition: border-color .15s, box-shadow .15s, background .15s;
   }
-  input.input:focus {
+  input.input:focus, select.input:focus {
     outline: none; border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
   input.input::placeholder { color: var(--text-3); }
   input.input:disabled { opacity: .55; }
+  select.input { cursor: pointer; }
+  select.input.small { padding: 4px 8px; font-size: 12px; }
 
   /* ─── Buttons ─── */
   .btn {
@@ -286,6 +288,9 @@
     font-family: 'IBM Plex Mono', monospace;
     font-size: 11px; color: var(--text-3); letter-spacing: .06em;
   }
+  .section-head .filter { display: inline-flex; gap: 4px; margin-right: 12px; }
+  .section-head .filter .btn-ghost { padding: 4px 10px; font-size: 10px; }
+  .section-head .filter .btn-ghost.active { color: var(--accent); border-color: var(--accent); }
 
   /* ─── Upload item ─── */
   .item {

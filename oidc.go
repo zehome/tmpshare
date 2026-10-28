@@ -24,9 +24,32 @@ const (
 )
 
 type session struct {
+	subject   string
 	user      string
+	admin     bool
 	idToken   string
 	expiresAt time.Time
+}
+
+type claimRule struct {
+	claim  string
+	values []string
+}
+
+func envClaimRule(prefix string) claimRule {
+	rule := claimRule{claim: envOr(prefix+"_CLAIM", "groups")}
+	for v := range strings.SplitSeq(os.Getenv(prefix+"_VALUES"), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			rule.values = append(rule.values, v)
+		}
+	}
+	return rule
+}
+
+func (c claimRule) matches(claims map[string]any) bool {
+	return slices.ContainsFunc(claimValues(claims, c.claim), func(v string) bool {
+		return slices.Contains(c.values, v)
+	})
 }
 
 type oidcAuth struct {
@@ -34,8 +57,8 @@ type oidcAuth struct {
 	clientID     string
 	clientSecret string
 	scopes       []string
-	adminClaim   string
-	adminValues  []string
+	admins       claimRule
+	users        claimRule
 	sessionTTL   time.Duration
 	redirectURL  string
 	secure       bool
@@ -55,14 +78,9 @@ func newOIDCAuth(issuer string) (*oidcAuth, error) {
 	if clientID == "" {
 		return nil, errors.New("OIDC_CLIENT_ID is required")
 	}
-	var adminValues []string
-	for v := range strings.SplitSeq(os.Getenv("OIDC_ADMIN_VALUES"), ",") {
-		if v = strings.TrimSpace(v); v != "" {
-			adminValues = append(adminValues, v)
-		}
-	}
-	if len(adminValues) == 0 {
-		return nil, errors.New("OIDC_ADMIN_VALUES is required")
+	admins, users := envClaimRule("OIDC_ADMIN"), envClaimRule("OIDC_USER")
+	if len(admins.values) == 0 && len(users.values) == 0 {
+		return nil, errors.New("OIDC_ADMIN_VALUES or OIDC_USER_VALUES is required")
 	}
 	scopes := strings.Fields(envOr("OIDC_SCOPES", "openid profile email"))
 	if !slices.Contains(scopes, oidc.ScopeOpenID) {
@@ -78,8 +96,8 @@ func newOIDCAuth(issuer string) (*oidcAuth, error) {
 		clientID:     clientID,
 		clientSecret: os.Getenv("OIDC_CLIENT_SECRET"),
 		scopes:       scopes,
-		adminClaim:   envOr("OIDC_ADMIN_CLAIM", "groups"),
-		adminValues:  adminValues,
+		admins:       admins,
+		users:        users,
 		sessionTTL:   ttl,
 		redirectURL:  baseURL + "/oidc/callback",
 		secure:       strings.HasPrefix(baseURL, "https://"),
@@ -127,18 +145,26 @@ func (o *oidcAuth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state, nonce, verifier := rand.Text(), rand.Text(), oauth2.GenerateVerifier()
-	o.setCookie(w, loginCookieName, state+"."+nonce+"."+verifier, "/oidc/", loginCookieMaxAge)
+	loginState := url.Values{"state": {state}, "nonce": {nonce}, "verifier": {verifier}}
+	if next := r.URL.Query().Get("next"); localPath(next) {
+		loginState.Set("next", next)
+	}
+	o.setCookie(w, loginCookieName, loginState.Encode(), "/oidc/", loginCookieMaxAge)
 	authURL := o.oauth2Config(p).AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier))
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
+func localPath(s string) bool {
+	return strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//") && !strings.HasPrefix(s, "/\\")
+}
+
 func (o *oidcAuth) callback(w http.ResponseWriter, r *http.Request) {
-	user, idToken, err := o.completeLogin(r)
+	s, next, err := o.completeLogin(r)
 	o.clearCookie(w, loginCookieName, "/oidc/")
 	var forbidden *forbiddenUserError
 	switch {
 	case errors.As(err, &forbidden):
-		log.Printf("oidc login refused for %s: no %q value in %v", forbidden.user, o.adminClaim, o.adminValues)
+		log.Printf("oidc login refused for %s: matches neither OIDC_ADMIN_VALUES nor OIDC_USER_VALUES", forbidden.user)
 		target := "/?login_error=forbidden"
 		if u := o.endSessionURL(forbidden.idToken, "forbidden"); u != "" {
 			target = u
@@ -152,71 +178,76 @@ func (o *oidcAuth) callback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := rand.Text()
+	s.expiresAt = time.Now().Add(o.sessionTTL)
 	o.sessionsMu.Lock()
-	o.sessions[id] = session{user: user, idToken: idToken, expiresAt: time.Now().Add(o.sessionTTL)}
+	o.sessions[id] = s
 	o.sessionsMu.Unlock()
 	o.setCookie(w, sessionCookieName, id, "/", o.sessionTTL)
-	log.Printf("oidc login: %s", user)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	log.Printf("oidc login: %s admin=%v", s.user, s.admin)
+	if next == "" {
+		next = "/"
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 type forbiddenUserError struct{ user, idToken string }
 
 func (e *forbiddenUserError) Error() string { return "user " + e.user + " is not allowed" }
 
-func (o *oidcAuth) completeLogin(r *http.Request) (user, idToken string, err error) {
+func (o *oidcAuth) completeLogin(r *http.Request) (s session, next string, err error) {
 	c, err := r.Cookie(loginCookieName)
 	if err != nil {
-		return "", "", errors.New("login cookie missing or expired")
+		return s, "", errors.New("login cookie missing or expired")
 	}
-	state, rest, _ := strings.Cut(c.Value, ".")
-	nonce, verifier, _ := strings.Cut(rest, ".")
+	loginState, err := url.ParseQuery(c.Value)
+	if err != nil {
+		return s, "", err
+	}
 	q := r.URL.Query()
-	if state == "" || q.Get("state") != state {
-		return "", "", errors.New("state mismatch")
+	if state := loginState.Get("state"); state == "" || q.Get("state") != state {
+		return s, "", errors.New("state mismatch")
 	}
 	if e := q.Get("error"); e != "" {
-		return "", "", errors.New("identity provider error: " + e + " " + q.Get("error_description"))
+		return s, "", errors.New("identity provider error: " + e + " " + q.Get("error_description"))
 	}
 
 	p, err := o.discover()
 	if err != nil {
-		return "", "", err
+		return s, "", err
 	}
 	ctx := oidc.ClientContext(r.Context(), o.httpClient)
-	tok, err := o.oauth2Config(p).Exchange(ctx, q.Get("code"), oauth2.VerifierOption(verifier))
+	tok, err := o.oauth2Config(p).Exchange(ctx, q.Get("code"), oauth2.VerifierOption(loginState.Get("verifier")))
 	if err != nil {
-		return "", "", err
+		return s, "", err
 	}
 	rawIDToken, ok := tok.Extra("id_token").(string)
 	if !ok {
-		return "", "", errors.New("no id_token in token response")
+		return s, "", errors.New("no id_token in token response")
 	}
 	idt, err := p.Verifier(&oidc.Config{ClientID: o.clientID}).Verify(ctx, rawIDToken)
 	if err != nil {
-		return "", "", err
+		return s, "", err
 	}
-	if idt.Nonce != nonce {
-		return "", "", errors.New("nonce mismatch")
+	if idt.Nonce != loginState.Get("nonce") {
+		return s, "", errors.New("nonce mismatch")
 	}
 	var claims map[string]any
 	if err := idt.Claims(&claims); err != nil {
-		return "", "", err
+		return s, "", err
 	}
 
-	user = idt.Subject
+	s = session{subject: idt.Subject, user: idt.Subject, idToken: rawIDToken}
 	for _, name := range []string{"preferred_username", "email"} {
 		if v, ok := claims[name].(string); ok && v != "" {
-			user = v
+			s.user = v
 			break
 		}
 	}
-	if !slices.ContainsFunc(claimValues(claims, o.adminClaim), func(v string) bool {
-		return slices.Contains(o.adminValues, v)
-	}) {
-		return "", "", &forbiddenUserError{user: user, idToken: rawIDToken}
+	s.admin = o.admins.matches(claims)
+	if !s.admin && !o.users.matches(claims) {
+		return session{}, "", &forbiddenUserError{user: s.user, idToken: rawIDToken}
 	}
-	return user, rawIDToken, nil
+	return s, loginState.Get("next"), nil
 }
 
 func claimValues(claims map[string]any, path string) []string {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"crypto/tls"
 	"embed"
 	"encoding/base32"
@@ -15,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,16 +62,20 @@ type meta struct {
 	Size        int64     `json:"size"`
 	CreatedAt   time.Time `json:"created_at"`
 	ExpiresAt   time.Time `json:"expires_at"`
+	OwnerID     string    `json:"owner_id,omitempty"`
+	OwnerName   string    `json:"owner_name,omitempty"`
+	Visibility  string    `json:"visibility,omitempty"`
 }
 
 type uploadResponse struct {
-	Success   bool      `json:"success"`
-	Key       string    `json:"key"`
-	Name      string    `json:"name"`
-	Size      int64     `json:"size"`
-	URL       string    `json:"url"`
-	URLNamed  string    `json:"url_named"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Success    bool      `json:"success"`
+	Key        string    `json:"key"`
+	Name       string    `json:"name"`
+	Size       int64     `json:"size"`
+	URL        string    `json:"url"`
+	URLNamed   string    `json:"url_named"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Visibility string    `json:"visibility"`
 }
 
 var (
@@ -90,7 +94,8 @@ var (
 	http3Enabled    bool
 	behindProxy     bool
 
-	oidcLogin *oidcAuth
+	oidcLogin         *oidcAuth
+	defaultVisibility string
 
 	buildVersion = "dev"
 
@@ -102,55 +107,6 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
-}
-
-func authed(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !checkAuth(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		h(w, r)
-	}
-}
-
-func authStatus(w http.ResponseWriter, r *http.Request) {
-	methods := []string{}
-	if uploadToken != "" {
-		methods = append(methods, "token")
-	}
-	if oidcLogin != nil {
-		methods = append(methods, "oidc")
-	}
-	user, method := authenticate(r)
-	status := http.StatusOK
-	if method == "" {
-		status = http.StatusUnauthorized
-	}
-	writeJSON(w, status, map[string]any{"user": user, "method": method, "methods": methods})
-}
-
-func checkAuth(r *http.Request) bool {
-	_, method := authenticate(r)
-	return method != ""
-}
-
-func authenticate(r *http.Request) (user, method string) {
-	if oidcLogin != nil {
-		if s, ok := oidcLogin.session(r); ok {
-			return s.user, "oidc"
-		}
-	}
-	got := r.Header.Get("X-Auth-Token")
-	if got == "" {
-		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-			got = strings.TrimPrefix(h, "Bearer ")
-		}
-	}
-	if uploadToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(uploadToken)) == 1 {
-		return "", "token"
-	}
-	return "", ""
 }
 
 func main() {
@@ -173,6 +129,16 @@ func main() {
 	}
 	if uploadToken == "" && oidcLogin == nil {
 		log.Fatal("UPLOAD_TOKEN or OIDC_ISSUER_URL is required")
+	}
+	defaultVisibility = visibilityPublic
+	if oidcLogin != nil {
+		defaultVisibility = visibilityUsers
+	}
+	if v := os.Getenv("DEFAULT_VISIBILITY"); v != "" {
+		if !validVisibility(v) {
+			log.Fatalf("invalid DEFAULT_VISIBILITY: %q", v)
+		}
+		defaultVisibility = v
 	}
 
 	if v := os.Getenv("MAX_UPLOAD_SIZE"); v != "" {
@@ -229,7 +195,7 @@ func main() {
 	mux.HandleFunc("/u/", authed(upload))
 	mux.HandleFunc("/list", authed(list))
 	mux.HandleFunc("/finalize/", authed(finalize))
-	mux.HandleFunc("/api/", authed(apiDelete))
+	mux.HandleFunc("/api/", authed(apiFile))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})
@@ -514,6 +480,11 @@ func upload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid expires: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	visibility, err := parseVisibility(r.URL.Query().Get("visibility"))
+	if err != nil {
+		http.Error(w, "invalid visibility: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	body := io.Reader(r.Body)
 	if maxUploadSize > 0 {
@@ -526,7 +497,7 @@ func upload(w http.ResponseWriter, r *http.Request) {
 		ct = "application/octet-stream"
 	}
 
-	resp, err := store(name, ct, body, expires)
+	resp, err := store(newMeta(r, name, ct, visibility), body, expires)
 	if err != nil {
 		uploadError(w, err)
 		return
@@ -567,11 +538,16 @@ func uploadMultipart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid expires: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	visibility, err := parseVisibility(r.FormValue("visibility"))
+	if err != nil {
+		http.Error(w, "invalid visibility: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 	ct := fh.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	resp, err := store(name, ct, f, expires)
+	resp, err := store(newMeta(r, name, ct, visibility), f, expires)
 	if err != nil {
 		uploadError(w, err)
 		return
@@ -589,6 +565,7 @@ func setupTus() (http.Handler, error) {
 		StoreComposer:           composer,
 		MaxSize:                 maxUploadSize,
 		RespectForwardedHeaders: behindProxy,
+		PreUploadCreateCallback: prepareTusUpload,
 		PreFinishResponseCallback: func(evt tushandler.HookEvent) (tushandler.HTTPResponse, error) {
 			return finalizeTus(evt.Upload)
 		},
@@ -596,9 +573,25 @@ func setupTus() (http.Handler, error) {
 	return tushandler.NewHandler(cfg)
 }
 
+func prepareTusUpload(evt tushandler.HookEvent) (tushandler.HTTPResponse, tushandler.FileInfoChanges, error) {
+	visibility, err := parseVisibility(evt.Upload.MetaData["visibility"])
+	if err != nil {
+		return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{},
+			tushandler.NewError("ERR_INVALID_VISIBILITY", "invalid visibility: "+err.Error(), http.StatusBadRequest)
+	}
+	who, _ := authenticate(&http.Request{Header: evt.HTTPRequest.Header})
+	metaData := tushandler.MetaData{"visibility": visibility, "owner_id": who.id, "owner_name": who.name}
+	for _, k := range []string{"filename", "filetype", "expires"} {
+		if v, ok := evt.Upload.MetaData[k]; ok {
+			metaData[k] = v
+		}
+	}
+	return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{MetaData: metaData}, nil
+}
+
 func authedTus(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodOptions && !checkAuth(r) {
+		if _, ok := authenticate(r); r.Method != http.MethodOptions && !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -621,6 +614,10 @@ func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
+	visibility, err := parseVisibility(info.MetaData["visibility"])
+	if err != nil {
+		visibility = defaultVisibility
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -641,6 +638,7 @@ func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
 	m := meta{
 		Key: key, Name: name, ContentType: ct,
 		Size: info.Size, CreatedAt: now, ExpiresAt: now.Add(expires),
+		OwnerID: info.MetaData["owner_id"], OwnerName: info.MetaData["owner_name"], Visibility: visibility,
 	}
 	if err := writeMeta(key, m); err != nil {
 		_ = os.Remove(dst)
@@ -655,6 +653,7 @@ func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
 		"url_named":  fmt.Sprintf("%s/%s/%s", baseURL, key, urlEncode(name)),
 		"expires_at": m.ExpiresAt,
 		"size":       info.Size,
+		"visibility": m.Visibility,
 	})
 	if err := os.WriteFile(mapPath, mapData, 0o644); err != nil {
 		log.Printf("finalize: write mapping: %v", err)
@@ -689,7 +688,12 @@ func finalize(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
-func store(name, contentType string, body io.Reader, expires time.Duration) (*uploadResponse, error) {
+func newMeta(r *http.Request, name, contentType, visibility string) meta {
+	who, _ := authenticate(r)
+	return meta{Name: name, ContentType: contentType, OwnerID: who.id, OwnerName: who.name, Visibility: visibility}
+}
+
+func store(m meta, body io.Reader, expires time.Duration) (*uploadResponse, error) {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -697,6 +701,7 @@ func store(name, contentType string, body io.Reader, expires time.Duration) (*up
 	if err != nil {
 		return nil, err
 	}
+	m.Key = key
 	dataPath := filepath.Join(dataDir, key)
 	out, err := os.Create(dataPath)
 	if err != nil {
@@ -714,22 +719,20 @@ func store(name, contentType string, body io.Reader, expires time.Duration) (*up
 	}
 
 	now := time.Now().UTC()
-	m := meta{
-		Key: key, Name: name, ContentType: contentType,
-		Size: n, CreatedAt: now, ExpiresAt: now.Add(expires),
-	}
+	m.Size, m.CreatedAt, m.ExpiresAt = n, now, now.Add(expires)
 	if err := writeMeta(key, m); err != nil {
 		os.Remove(dataPath)
 		return nil, err
 	}
 	return &uploadResponse{
-		Success:   true,
-		Key:       key,
-		Name:      name,
-		Size:      n,
-		URL:       fmt.Sprintf("%s/%s", baseURL, key),
-		URLNamed:  fmt.Sprintf("%s/%s/%s", baseURL, key, urlEncode(name)),
-		ExpiresAt: m.ExpiresAt,
+		Success:    true,
+		Key:        key,
+		Name:       m.Name,
+		Size:       n,
+		URL:        fmt.Sprintf("%s/%s", baseURL, key),
+		URLNamed:   fmt.Sprintf("%s/%s/%s", baseURL, key, urlEncode(m.Name)),
+		ExpiresAt:  m.ExpiresAt,
+		Visibility: m.Visibility,
 	}, nil
 }
 
@@ -750,6 +753,15 @@ func download(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	who, authenticated := authenticate(r)
+	if !canRead(who, authenticated, m) {
+		if !authenticated && oidcLogin != nil {
+			http.Redirect(w, r, "/oidc/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 
@@ -774,6 +786,9 @@ func download(w http.ResponseWriter, r *http.Request, key string) {
 
 	w.Header().Set("Content-Type", m.ContentType)
 	w.Header().Set("Content-Disposition", contentDisposition(dispositionFor(m.ContentType), m.Name))
+	if m.visibility() != visibilityPublic {
+		w.Header().Set("Cache-Control", "private")
+	}
 	http.ServeContent(w, r, m.Name, st.ModTime(), f)
 }
 
@@ -814,7 +829,8 @@ func urlEncode(s string) string {
 	return b.String()
 }
 
-func list(w http.ResponseWriter, _ *http.Request) {
+func list(w http.ResponseWriter, r *http.Request) {
+	who, _ := authenticate(r)
 	mu.Lock()
 	defer mu.Unlock()
 	entries, err := os.ReadDir(dataDir)
@@ -833,7 +849,7 @@ func list(w http.ResponseWriter, _ *http.Request) {
 		if err != nil {
 			continue
 		}
-		if now.After(m.ExpiresAt) {
+		if now.After(m.ExpiresAt) || (!who.admin && m.OwnerID != who.id) {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -844,13 +860,16 @@ func list(w http.ResponseWriter, _ *http.Request) {
 			"expires_at": m.ExpiresAt,
 			"url":        fmt.Sprintf("%s/%s", baseURL, m.Key),
 			"url_named":  fmt.Sprintf("%s/%s/%s", baseURL, m.Key, urlEncode(m.Name)),
+			"owner_name": m.OwnerName,
+			"visibility": m.visibility(),
+			"mine":       m.OwnerID == who.id,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"count": len(out), "files": out})
 }
 
-func apiDelete(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodDelete {
+func apiFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete && r.Method != http.MethodPatch {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -859,7 +878,8 @@ func apiDelete(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, err := readMeta(key); err != nil {
+	m, err := readMeta(key)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			http.NotFound(w, r)
 			return
@@ -867,11 +887,43 @@ func apiDelete(w http.ResponseWriter, r *http.Request) {
 		internalError(w, err)
 		return
 	}
-	if err := purge(key); err != nil {
+	if who, authenticated := authenticate(r); !canManage(who, authenticated, m) {
+		http.NotFound(w, r)
+		return
+	}
+
+	if r.Method == http.MethodDelete {
+		if err := purge(key); err != nil {
+			internalError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key})
+		return
+	}
+
+	var req struct {
+		Visibility string `json:"visibility"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || !validVisibility(req.Visibility) {
+		http.Error(w, "visibility must be public, users or private", http.StatusBadRequest)
+		return
+	}
+	if err := updateVisibility(key, req.Visibility); err != nil {
 		internalError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key, "visibility": req.Visibility})
+}
+
+func updateVisibility(key, visibility string) error {
+	mu.Lock()
+	defer mu.Unlock()
+	m, err := readMetaUnlocked(key)
+	if err != nil {
+		return err
+	}
+	m.Visibility = visibility
+	return writeMeta(key, m)
 }
 
 func janitor() {
