@@ -17,12 +17,14 @@ RUN go mod download
 COPY main.go ./
 COPY --from=web /src/web ./web
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/tmpshare .
+RUN mkdir -m 1777 /out/tmp
 
 # ---------- Stage 3 : runtime ----------
 FROM scratch
 # Root CAs — sans ça, autocert ne peut pas vérifier le cert TLS de Let's Encrypt.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/tmpshare /tmpshare
+COPY --from=build /out/tmp /tmp
 
 ENV LISTEN=":8080" \
     DATA_DIR="/data" \

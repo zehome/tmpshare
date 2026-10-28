@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -141,10 +142,10 @@ func main() {
 	}
 	defaultExpires = d
 
-	maxUploadSize = 0
 	if v := os.Getenv("MAX_UPLOAD_SIZE"); v != "" {
-		if _, err := fmt.Sscanf(v, "%d", &maxUploadSize); err != nil {
-			log.Fatalf("MAX_UPLOAD_SIZE invalide: %v", err)
+		maxUploadSize, err = strconv.ParseInt(v, 10, 64)
+		if err != nil || maxUploadSize < 0 {
+			log.Fatalf("invalid MAX_UPLOAD_SIZE: %q", v)
 		}
 	}
 
@@ -436,6 +437,14 @@ func internalError(w http.ResponseWriter, err error) {
 	http.Error(w, "internal error", http.StatusInternalServerError)
 }
 
+func uploadError(w http.ResponseWriter, err error) {
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	internalError(w, err)
+}
+
 func serveFavicon(w http.ResponseWriter, r *http.Request) {
 	b, err := webFS.ReadFile("web/favicon.svg")
 	if err != nil {
@@ -477,7 +486,7 @@ func upload(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := store(name, ct, body, expires)
 	if err != nil {
-		internalError(w, err)
+		uploadError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -488,6 +497,10 @@ func uploadMultipart(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
 	}
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			uploadError(w, err)
+			return
+		}
 		http.Error(w, "invalid multipart body", http.StatusBadRequest)
 		return
 	}
@@ -518,7 +531,7 @@ func uploadMultipart(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := store(name, ct, f, expires)
 	if err != nil {
-		internalError(w, err)
+		uploadError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
