@@ -9,7 +9,7 @@ COPY web ./web
 RUN npm run build
 
 # ---------- Stage 2 : binaire Go ----------
-FROM docker.io/library/golang:1.25-alpine AS build
+FROM docker.io/library/golang:1.26-alpine AS build
 WORKDIR /src
 RUN apk add --no-cache ca-certificates
 COPY go.mod go.sum ./

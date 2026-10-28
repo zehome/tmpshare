@@ -7,10 +7,10 @@
   },
   "dependencies": {
     "htm": "^3.1.1",
-    "preact": "^10.29.1",
+    "preact": "^11.1.0",
     "tus-js-client": "^4.3.1"
   },
   "devDependencies": {
-    "esbuild": "^0.28.0"
+    "esbuild": "^0.28.2"
   }
 }
