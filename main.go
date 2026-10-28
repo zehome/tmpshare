@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"embed"
 	"encoding/base32"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -36,8 +38,21 @@ var windowsDeviceFiles = func() map[string]bool {
 	return m
 }()
 
-//go:embed web
+//go:embed web/index.html web/favicon.svg web/vendor web/static
 var webFS embed.FS
+
+var inlineContentTypes = map[string]bool{
+	"application/pdf": true,
+	"image/avif":      true,
+	"image/gif":       true,
+	"image/jpeg":      true,
+	"image/png":       true,
+	"image/webp":      true,
+	"text/plain":      true,
+}
+
+const indexCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 type meta struct {
 	Key         string    `json:"key"`
@@ -72,6 +87,7 @@ var (
 	tlsRedirectPort string
 	tlsACMEEmail    string
 	http3Enabled    bool
+	behindProxy     bool
 
 	buildVersion = "dev"
 
@@ -106,17 +122,7 @@ func checkAuth(r *http.Request) bool {
 			got = strings.TrimPrefix(h, "Bearer ")
 		}
 	}
-	if got == "" {
-		got = r.URL.Query().Get("token")
-	}
-	if len(got) != len(uploadToken) {
-		return false
-	}
-	var diff byte
-	for i := 0; i < len(got); i++ {
-		diff |= got[i] ^ uploadToken[i]
-	}
-	return diff == 0
+	return subtle.ConstantTimeCompare([]byte(got), []byte(uploadToken)) == 1
 }
 
 func main() {
@@ -162,6 +168,7 @@ func main() {
 	case "1", "true", "yes", "on":
 		http3Enabled = true
 	}
+	behindProxy = tlsListen == ""
 
 	if err := os.MkdirAll(tusDir, 0o755); err != nil {
 		log.Fatalf("création %s: %v", tusDir, err)
@@ -172,12 +179,19 @@ func main() {
 		log.Fatalf("tusd setup: %v", err)
 	}
 
+	assets, err := fs.Sub(webFS, "web")
+	if err != nil {
+		log.Fatalf("embedded web assets: %v", err)
+	}
+	assetHandler := serveAssets(http.FileServerFS(assets))
+
 	go janitor()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", root)
 	mux.HandleFunc("/favicon.svg", serveFavicon)
-	mux.HandleFunc("/vendor/", serveVendor)
+	mux.Handle("/vendor/", assetHandler)
+	mux.Handle("/static/", assetHandler)
 	mux.HandleFunc("/u/", authed(upload))
 	mux.HandleFunc("/list", authed(list))
 	mux.HandleFunc("/finalize/", authed(finalize))
@@ -198,13 +212,13 @@ func main() {
 		if err := os.MkdirAll(tlsCacheDir, 0o700); err != nil {
 			log.Fatalf("création %s: %v", tlsCacheDir, err)
 		}
-		serveTLS(mux, listen)
+		serveTLS(securityHeaders(mux), listen)
 		return
 	}
 
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           accessLogger(mux, "http"),
+		Handler:           accessLogger(securityHeaders(mux), "http"),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	log.Printf("tmpshare en écoute sur %s — data=%s base=%s default-expires=%s",
@@ -320,11 +334,9 @@ func accessLogger(h http.Handler, proto string) http.Handler {
 		lw := &logResponseWriter{ResponseWriter: w}
 		h.ServeHTTP(lw, r)
 		addr := r.RemoteAddr
-		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			if i := strings.Index(fwd, ","); i >= 0 {
-				fwd = fwd[:i]
-			}
-			addr = strings.TrimSpace(fwd)
+		if fwd := r.Header.Get("X-Forwarded-For"); behindProxy && fwd != "" {
+			first, _, _ := strings.Cut(fwd, ",")
+			addr = strings.TrimSpace(first)
 		}
 		status := lw.status
 		if status == 0 {
@@ -376,8 +388,6 @@ func root(w http.ResponseWriter, r *http.Request) {
 		serveIndex(w, r)
 	case p == "/" && r.Method == http.MethodPost:
 		authed(uploadMultipart)(w, r)
-	case strings.HasPrefix(p, "/static/"):
-		serveStatic(w, r)
 	default:
 		rest := strings.TrimPrefix(p, "/")
 		key, _, _ := strings.Cut(rest, "/")
@@ -392,21 +402,38 @@ func root(w http.ResponseWriter, r *http.Request) {
 func serveIndex(w http.ResponseWriter, _ *http.Request) {
 	b, err := webFS.ReadFile("web/index.html")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Security-Policy", indexCSP)
 	_, _ = w.Write(b)
 }
 
-func serveStatic(w http.ResponseWriter, r *http.Request) {
-	sub, err := fs.Sub(webFS, "web")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	http.StripPrefix("/", http.FileServer(http.FS(sub))).ServeHTTP(w, r)
+func serveAssets(fileServer http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		fileServer.ServeHTTP(w, r)
+	})
+}
+
+func securityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		h.ServeHTTP(w, r)
+	})
+}
+
+func internalError(w http.ResponseWriter, err error) {
+	log.Printf("internal error: %v", err)
+	http.Error(w, "internal error", http.StatusInternalServerError)
 }
 
 func serveFavicon(w http.ResponseWriter, r *http.Request) {
@@ -418,16 +445,6 @@ func serveFavicon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/svg+xml")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(b)
-}
-
-func serveVendor(w http.ResponseWriter, r *http.Request) {
-	sub, err := fs.Sub(webFS, "web")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	http.FileServer(http.FS(sub)).ServeHTTP(w, r)
 }
 
 func upload(w http.ResponseWriter, r *http.Request) {
@@ -460,8 +477,7 @@ func upload(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := store(name, ct, body, expires)
 	if err != nil {
-		log.Printf("upload error: %v", err)
-		http.Error(w, "upload échoué: "+err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -472,7 +488,7 @@ func uploadMultipart(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
 	}
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		http.Error(w, "multipart invalide: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "invalid multipart body", http.StatusBadRequest)
 		return
 	}
 	f, fh, err := r.FormFile("file")
@@ -502,8 +518,7 @@ func uploadMultipart(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := store(name, ct, f, expires)
 	if err != nil {
-		log.Printf("upload error: %v", err)
-		http.Error(w, "upload échoué: "+err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -518,7 +533,7 @@ func setupTus() (http.Handler, error) {
 		BasePath:                "/files/",
 		StoreComposer:           composer,
 		MaxSize:                 maxUploadSize,
-		RespectForwardedHeaders: true,
+		RespectForwardedHeaders: behindProxy,
 		PreFinishResponseCallback: func(evt tushandler.HookEvent) (tushandler.HTTPResponse, error) {
 			return finalizeTus(evt.Upload)
 		},
@@ -611,7 +626,7 @@ func finalize(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "pas encore prêt", http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	_ = os.Remove(mapPath)
@@ -672,7 +687,7 @@ func download(w http.ResponseWriter, r *http.Request, key string) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	if time.Now().After(m.ExpiresAt) {
@@ -694,19 +709,28 @@ func download(w http.ResponseWriter, r *http.Request, key string) {
 	dataPath := filepath.Join(dataDir, m.Key)
 	f, err := os.Open(dataPath)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 
 	w.Header().Set("Content-Type", m.ContentType)
-	w.Header().Set("Content-Disposition", contentDisposition("inline", m.Name))
+	w.Header().Set("Content-Disposition", contentDisposition(dispositionFor(m.ContentType), m.Name))
 	http.ServeContent(w, r, m.Name, st.ModTime(), f)
+}
+
+func dispositionFor(contentType string) string {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err == nil && (inlineContentTypes[mediaType] ||
+		strings.HasPrefix(mediaType, "audio/") || strings.HasPrefix(mediaType, "video/")) {
+		return "inline"
+	}
+	return "attachment"
 }
 
 func contentDisposition(disp, name string) string {
@@ -743,7 +767,7 @@ func list(w http.ResponseWriter, _ *http.Request) {
 	defer mu.Unlock()
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	out := []map[string]any{}
@@ -788,11 +812,11 @@ func apiDelete(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	if err := purge(key); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		internalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "key": key})
