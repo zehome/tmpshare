@@ -33,7 +33,12 @@ function fmtTime(d) {
   return new Date(d).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
 }
 
-const authHeaders = (token) => ({ 'X-Auth-Token': token });
+const authHeaders = (token) => (token ? { 'X-Auth-Token': token } : {});
+
+const LOGIN_ERRORS = {
+  forbidden: 'Votre compte n\'a pas les droits requis pour tmpshare',
+  failed: 'Échec de la connexion SSO',
+};
 
 function App() {
   const [token, setToken]         = useState(() => localStorage.getItem(TOKEN_KEY) || '');
@@ -42,6 +47,13 @@ function App() {
   const [uploads, setUploads]     = useState([]);
   const [authMode, setAuthMode]   = useState('loading');
   const [authState, setAuthState] = useState('idle');
+  const [authMethods, setAuthMethods] = useState([]);
+  const [sessionMethod, setSessionMethod] = useState('');
+  const [user, setUser]           = useState('');
+  const [loginError]              = useState(() => {
+    const params = new URLSearchParams(location.search);
+    return params.get('login_error') || params.get('state');
+  });
   const [toast, setToast]         = useState('');
   const [files, setFiles]         = useState([]);
   const [filesLoading, setFilesLoading] = useState(false);
@@ -52,14 +64,19 @@ function App() {
   const toastTimer   = useRef(null);
 
   useEffect(() => {
-    fetch('/auth', { headers: token ? authHeaders(token) : {} })
-      .then(r => {
+    if (loginError) history.replaceState(null, '', location.pathname);
+    fetch('/auth', { headers: authHeaders(token) })
+      .then(async r => {
+        const data = await r.json();
+        setAuthMethods(data.methods || []);
         if (r.status === 401) {
           if (token) { localStorage.removeItem(TOKEN_KEY); setToken(''); }
           setAuthMode('no-token');
           return;
         }
         if (!r.ok) throw new Error('HTTP ' + r.status);
+        setSessionMethod(data.method);
+        setUser(data.user || '');
         setAuthMode('authed');
       })
       .catch(() => setAuthMode('no-token'));
@@ -125,14 +142,23 @@ function App() {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       localStorage.setItem(TOKEN_KEY, t);
       setToken(t);
+      setSessionMethod('token');
       setAuthMode('authed');
       setDraft(''); setAuthState('idle');
     } catch (_) { setAuthState('bad'); }
   };
 
-  const clearToken = () => {
+  const logout = async () => {
     if (uploads.some(u => u.status === 'uploading') &&
         !confirm('Des uploads sont en cours. Déconnexion ?')) return;
+    if (sessionMethod === 'oidc') {
+      try {
+        const r = await fetch('/oidc/logout', { method: 'POST' });
+        const data = await r.json();
+        location.assign(data.redirect || '/');
+      } catch (_) { showToast('Erreur déconnexion'); }
+      return;
+    }
     localStorage.removeItem(TOKEN_KEY);
     setToken(''); setUploads([]); setAuthMode('no-token');
   };
@@ -202,7 +228,9 @@ function App() {
       draft=${draftToken}
       onChangeDraft=${v => { setDraft(v); if (authState === 'bad') setAuthState('idle'); }}
       onSubmit=${saveToken}
-      state=${authState} />`;
+      state=${authState}
+      methods=${authMethods}
+      loginError=${LOGIN_ERRORS[loginError] || (loginError ? LOGIN_ERRORS.failed : '')} />`;
 
   const active = uploads.filter(u => u.status === 'uploading').length;
   const done   = uploads.filter(u => u.status === 'done').length;
@@ -211,10 +239,10 @@ function App() {
   return html`
     <div class="topbar">
       <div class="left">
-        <span><span class="dot"></span>session active</span>
+        <span><span class="dot"></span>session active${user ? ' · ' + user : ''}</span>
       </div>
       <div class="right">
-        <button class="btn-danger" onClick=${clearToken}>déconnexion</button>
+        <button class="btn-danger" onClick=${logout}>déconnexion</button>
       </div>
     </div>
 
@@ -277,8 +305,10 @@ function App() {
   `;
 }
 
-function AuthScreen({ draft, onChangeDraft, onSubmit, state }) {
+function AuthScreen({ draft, onChangeDraft, onSubmit, state, methods, loginError }) {
   const checking = state === 'checking';
+  const hasOidc = methods.includes('oidc');
+  const hasToken = methods.includes('token') || methods.length === 0;
   return html`
     <div class="auth-wrap">
       <div class="hero">
@@ -287,22 +317,30 @@ function AuthScreen({ draft, onChangeDraft, onSubmit, state }) {
       </div>
       <div class="auth-card">
         <div class="auth-status"><span class="sq"></span>auth required</div>
-        <div class="label">Jeton d'accès</div>
-        <div class="row">
-          <input type="password" class="input" autoFocus
-            value=${draft}
-            onInput=${e => onChangeDraft(e.target.value)}
-            onKeyDown=${e => e.key === 'Enter' && !checking && onSubmit()}
-            placeholder="UPLOAD_TOKEN"
-            disabled=${checking}
-            autocomplete="current-password" />
-          <button class="btn" onClick=${onSubmit} disabled=${checking || !draft.trim()}>
-            ${checking ? html`<span class="loader"></span> Vérification` : '→ Connexion'}
-          </button>
-        </div>
-        ${state === 'bad' && html`<div class="err-text">Jeton invalide · refusé par le serveur</div>`}
+        ${hasOidc && html`
+          <div class="label">Compte de l'organisation</div>
+          <a class="btn btn-sso" href="/oidc/login">→ Connexion SSO</a>
+        `}
+        ${loginError && html`<div class="err-text">${loginError}</div>`}
+        ${hasOidc && hasToken && html`<div class="auth-sep">ou</div>`}
+        ${hasToken && html`
+          <div class="label">Jeton d'accès</div>
+          <div class="row">
+            <input type="password" class="input" autoFocus=${!hasOidc}
+              value=${draft}
+              onInput=${e => onChangeDraft(e.target.value)}
+              onKeyDown=${e => e.key === 'Enter' && !checking && onSubmit()}
+              placeholder="UPLOAD_TOKEN"
+              disabled=${checking}
+              autocomplete="current-password" />
+            <button class="btn" onClick=${onSubmit} disabled=${checking || !draft.trim()}>
+              ${checking ? html`<span class="loader"></span> Vérification` : '→ Connexion'}
+            </button>
+          </div>
+          ${state === 'bad' && html`<div class="err-text">Jeton invalide · refusé par le serveur</div>`}
+        `}
         <div class="help" style="margin-top:18px">
-          Le jeton est conservé en <code>localStorage</code> uniquement après validation côté serveur.<br/>
+          ${hasToken && html`Le jeton est conservé en <code>localStorage</code> uniquement après validation côté serveur.<br/>`}
           Les téléchargements restent publics via l'URL générée — partagez-la uniquement aux destinataires.
         </div>
       </div>

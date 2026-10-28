@@ -8,6 +8,10 @@ services:
       TLS_ACME_EMAIL: contact@example.com
       BASE_URL: "https://t.example.com:444"
       UPLOAD_TOKEN: "xxx"
+      # OIDC_ISSUER_URL: https://sso.example.com/realms/example
+      # OIDC_CLIENT_ID: tmpshare
+      # OIDC_CLIENT_SECRET: "xxx"
+      # OIDC_ADMIN_VALUES: tmpshare-admins
     ports:
       - 444:444/tcp
       - 444:444/udp

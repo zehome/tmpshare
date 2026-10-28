@@ -90,6 +90,8 @@ var (
 	http3Enabled    bool
 	behindProxy     bool
 
+	oidcLogin *oidcAuth
+
 	buildVersion = "dev"
 
 	mu sync.Mutex
@@ -112,18 +114,43 @@ func authed(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func authStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+func authStatus(w http.ResponseWriter, r *http.Request) {
+	methods := []string{}
+	if uploadToken != "" {
+		methods = append(methods, "token")
+	}
+	if oidcLogin != nil {
+		methods = append(methods, "oidc")
+	}
+	user, method := authenticate(r)
+	status := http.StatusOK
+	if method == "" {
+		status = http.StatusUnauthorized
+	}
+	writeJSON(w, status, map[string]any{"user": user, "method": method, "methods": methods})
 }
 
 func checkAuth(r *http.Request) bool {
+	_, method := authenticate(r)
+	return method != ""
+}
+
+func authenticate(r *http.Request) (user, method string) {
+	if oidcLogin != nil {
+		if s, ok := oidcLogin.session(r); ok {
+			return s.user, "oidc"
+		}
+	}
 	got := r.Header.Get("X-Auth-Token")
 	if got == "" {
 		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 			got = strings.TrimPrefix(h, "Bearer ")
 		}
 	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(uploadToken)) == 1
+	if uploadToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(uploadToken)) == 1 {
+		return "", "token"
+	}
+	return "", ""
 }
 
 func main() {
@@ -132,15 +159,21 @@ func main() {
 	baseURL = strings.TrimRight(envOr("BASE_URL", "http://localhost:8080"), "/")
 	listen := envOr("LISTEN", ":8080")
 	uploadToken = os.Getenv("UPLOAD_TOKEN")
-	if uploadToken == "" {
-		log.Fatal("UPLOAD_TOKEN is required")
-	}
 
 	d, err := time.ParseDuration(envOr("DEFAULT_EXPIRES", "168h"))
 	if err != nil {
 		log.Fatalf("invalid DEFAULT_EXPIRES: %v", err)
 	}
 	defaultExpires = d
+
+	if issuer := os.Getenv("OIDC_ISSUER_URL"); issuer != "" {
+		if oidcLogin, err = newOIDCAuth(issuer); err != nil {
+			log.Fatalf("oidc: %v", err)
+		}
+	}
+	if uploadToken == "" && oidcLogin == nil {
+		log.Fatal("UPLOAD_TOKEN or OIDC_ISSUER_URL is required")
+	}
 
 	if v := os.Getenv("MAX_UPLOAD_SIZE"); v != "" {
 		maxUploadSize, err = strconv.ParseInt(v, 10, 64)
@@ -203,7 +236,17 @@ func main() {
 	mux.HandleFunc("/version", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"version": buildVersion})
 	})
-	mux.HandleFunc("/auth", authed(authStatus))
+	mux.HandleFunc("/auth", authStatus)
+	if oidcLogin != nil {
+		mux.HandleFunc("GET /oidc/login", oidcLogin.login)
+		mux.HandleFunc("GET /oidc/callback", oidcLogin.callback)
+		mux.HandleFunc("POST /oidc/logout", oidcLogin.logout)
+		go func() {
+			if _, err := oidcLogin.discover(); err != nil {
+				log.Printf("oidc discovery: %v", err)
+			}
+		}()
+	}
 	mux.Handle("/files/", http.StripPrefix("/files", authedTus(tusH)))
 
 	if tlsListen != "" {
@@ -422,6 +465,7 @@ func serveAssets(fileServer http.Handler) http.Handler {
 }
 
 func securityHeaders(h http.Handler) http.Handler {
+	h = http.NewCrossOriginProtection().Handler(h)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
@@ -835,6 +879,9 @@ func janitor() {
 	defer t.Stop()
 	for {
 		sweep()
+		if oidcLogin != nil {
+			oidcLogin.sweepSessions()
+		}
 		<-t.C
 	}
 }

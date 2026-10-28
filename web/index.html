@@ -205,6 +205,14 @@
   }
   .btn:hover:not(:disabled) { background: var(--accent-2); border-color: var(--accent-2); }
   .btn:disabled { opacity: .4; cursor: not-allowed; }
+  a.btn { text-decoration: none; }
+  .btn-sso { width: 100%; justify-content: center; }
+  .auth-sep {
+    display: flex; align-items: center; gap: 12px; margin: 24px 0;
+    font-family: 'IBM Plex Mono', monospace; font-size: 10px;
+    letter-spacing: .18em; text-transform: uppercase; color: var(--text-3);
+  }
+  .auth-sep::before, .auth-sep::after { content: ''; flex: 1; height: 1px; background: var(--border); }
   .btn-ghost {
     background: transparent; color: var(--text-2);
     border: 1px solid var(--border); padding: 8px 14px;
