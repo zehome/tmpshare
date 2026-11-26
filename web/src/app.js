@@ -234,7 +234,10 @@ function App() {
       onSuccess: async () => {
         const tusId = upload.url.split('/').filter(Boolean).pop();
         try {
-          const r = await fetch('/finalize/' + tusId, { headers: authHeaders(token) });
+          const r = await fetch('/finalize/' + encodeURIComponent(tusId), {
+            method: 'POST',
+            headers: authHeaders(token),
+          });
           if (!r.ok) throw new Error('finalize ' + r.status);
           const data = await r.json();
           upd({

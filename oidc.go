@@ -164,7 +164,7 @@ func (o *oidcAuth) callback(w http.ResponseWriter, r *http.Request) {
 	var forbidden *forbiddenUserError
 	switch {
 	case errors.As(err, &forbidden):
-		log.Printf("oidc login refused for %s: matches neither OIDC_ADMIN_VALUES nor OIDC_USER_VALUES", forbidden.user)
+		log.Printf("oidc login refused for %s: matches neither OIDC_ADMIN_VALUES nor OIDC_USER_VALUES", sanitizeLog(forbidden.user))
 		target := "/?login_error=forbidden"
 		if u := o.endSessionURL(forbidden.idToken, "forbidden"); u != "" {
 			target = u
@@ -172,7 +172,7 @@ func (o *oidcAuth) callback(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target, http.StatusSeeOther)
 		return
 	case err != nil:
-		log.Printf("oidc login failed: %v", err)
+		log.Printf("oidc login failed: %s", sanitizeLog(err.Error()))
 		http.Redirect(w, r, "/?login_error=failed", http.StatusSeeOther)
 		return
 	}
@@ -183,7 +183,7 @@ func (o *oidcAuth) callback(w http.ResponseWriter, r *http.Request) {
 	o.sessions[id] = s
 	o.sessionsMu.Unlock()
 	o.setCookie(w, sessionCookieName, id, "/", o.sessionTTL)
-	log.Printf("oidc login: %s admin=%v", s.user, s.admin)
+	log.Printf("oidc login: %s admin=%v", sanitizeLog(s.user), s.admin)
 	if next == "" {
 		next = "/"
 	}
@@ -285,7 +285,7 @@ func (o *oidcAuth) logout(w http.ResponseWriter, r *http.Request) {
 
 	redirect := "/"
 	if ok {
-		log.Printf("oidc logout: %s", s.user)
+		log.Printf("oidc logout: %s", sanitizeLog(s.user))
 		if u := o.endSessionURL(s.idToken, ""); u != "" {
 			redirect = u
 		}

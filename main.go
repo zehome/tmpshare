@@ -52,8 +52,13 @@ var inlineContentTypes = map[string]bool{
 	"text/plain":      true,
 }
 
-const indexCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; " +
-	"object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+const (
+	indexCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; " +
+		"object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+	uploadReadTimeout = 60 * time.Second
+	tusUploadMaxIdle  = 24 * time.Hour
+	defaultMaxExpires = 30 * 24 * time.Hour
+)
 
 type meta struct {
 	Key         string    `json:"key"`
@@ -83,6 +88,7 @@ var (
 	tusDir         string
 	baseURL        string
 	defaultExpires time.Duration
+	maxExpires     time.Duration
 	maxUploadSize  int64
 	uploadToken    string
 
@@ -116,11 +122,18 @@ func main() {
 	listen := envOr("LISTEN", ":8080")
 	uploadToken = os.Getenv("UPLOAD_TOKEN")
 
-	d, err := time.ParseDuration(envOr("DEFAULT_EXPIRES", "168h"))
-	if err != nil {
+	d, err := parseDuration(envOr("DEFAULT_EXPIRES", "168h"))
+	if err != nil || d <= 0 {
 		log.Fatalf("invalid DEFAULT_EXPIRES: %v", err)
 	}
 	defaultExpires = d
+	maxExpires = max(defaultExpires, defaultMaxExpires)
+	if v := os.Getenv("MAX_EXPIRES"); v != "" {
+		maxExpires, err = parseDuration(v)
+		if err != nil || maxExpires <= 0 {
+			log.Fatalf("invalid MAX_EXPIRES: %q", v)
+		}
+	}
 
 	if issuer := os.Getenv("OIDC_ISSUER_URL"); issuer != "" {
 		if oidcLogin, err = newOIDCAuth(issuer); err != nil {
@@ -174,18 +187,51 @@ func main() {
 		log.Fatalf("create %s: %v", tusDir, err)
 	}
 
-	tusH, err := setupTus()
+	mux, err := newMux()
 	if err != nil {
-		log.Fatalf("tusd setup: %v", err)
+		log.Fatal(err)
 	}
-
-	assets, err := fs.Sub(webFS, "web")
-	if err != nil {
-		log.Fatalf("embedded web assets: %v", err)
+	if oidcLogin != nil {
+		go func() {
+			if _, err := oidcLogin.discover(); err != nil {
+				log.Printf("oidc discovery: %v", err)
+			}
+		}()
 	}
-	assetHandler := serveAssets(http.FileServerFS(assets))
 
 	go janitor()
+
+	if tlsListen != "" {
+		if len(tlsDomains) == 0 {
+			log.Fatal("TLS_LISTEN is set but TLS_DOMAINS is missing (autocert needs the list of allowed domains)")
+		}
+		if err := os.MkdirAll(tlsCacheDir, 0o700); err != nil {
+			log.Fatalf("create %s: %v", tlsCacheDir, err)
+		}
+		serveTLS(securityHeaders(mux), listen)
+		return
+	}
+
+	srv := &http.Server{
+		Addr:              listen,
+		Handler:           accessLogger(securityHeaders(mux), "http"),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	log.Printf("tmpshare listening on %s, data=%s base=%s default-expires=%s",
+		listen, dataDir, baseURL, defaultExpires)
+	log.Fatal(srv.ListenAndServe())
+}
+
+func newMux() (*http.ServeMux, error) {
+	tusH, err := setupTus()
+	if err != nil {
+		return nil, fmt.Errorf("tusd setup: %w", err)
+	}
+	assets, err := fs.Sub(webFS, "web")
+	if err != nil {
+		return nil, fmt.Errorf("embedded web assets: %w", err)
+	}
+	assetHandler := serveAssets(http.FileServerFS(assets))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", root)
@@ -207,33 +253,9 @@ func main() {
 		mux.HandleFunc("GET /oidc/login", oidcLogin.login)
 		mux.HandleFunc("GET /oidc/callback", oidcLogin.callback)
 		mux.HandleFunc("POST /oidc/logout", oidcLogin.logout)
-		go func() {
-			if _, err := oidcLogin.discover(); err != nil {
-				log.Printf("oidc discovery: %v", err)
-			}
-		}()
 	}
 	mux.Handle("/files/", http.StripPrefix("/files", authedTus(tusH)))
-
-	if tlsListen != "" {
-		if len(tlsDomains) == 0 {
-			log.Fatal("TLS_LISTEN is set but TLS_DOMAINS is missing (autocert needs the list of allowed domains)")
-		}
-		if err := os.MkdirAll(tlsCacheDir, 0o700); err != nil {
-			log.Fatalf("create %s: %v", tlsCacheDir, err)
-		}
-		serveTLS(securityHeaders(mux), listen)
-		return
-	}
-
-	srv := &http.Server{
-		Addr:              listen,
-		Handler:           accessLogger(securityHeaders(mux), "http"),
-		ReadHeaderTimeout: 30 * time.Second,
-	}
-	log.Printf("tmpshare listening on %s, data=%s base=%s default-expires=%s",
-		listen, dataDir, baseURL, defaultExpires)
-	log.Fatal(srv.ListenAndServe())
+	return mux, nil
 }
 
 func serveTLS(mux http.Handler, listen string) {
@@ -342,19 +364,39 @@ func accessLogger(h http.Handler, proto string) http.Handler {
 		start := time.Now()
 		lw := &logResponseWriter{ResponseWriter: w}
 		h.ServeHTTP(lw, r)
-		addr := r.RemoteAddr
-		if fwd := r.Header.Get("X-Forwarded-For"); behindProxy && fwd != "" {
-			first, _, _ := strings.Cut(fwd, ",")
-			addr = strings.TrimSpace(first)
-		}
 		status := lw.status
 		if status == 0 {
 			status = http.StatusOK
 		}
 		log.Printf("%s %s %s %s %d %d %s",
-			addr, proto, r.Method, r.URL.RequestURI(),
+			sanitizeLog(clientAddr(r)), proto, sanitizeLog(r.Method), sanitizeLog(r.URL.RequestURI()),
 			status, lw.bytes, time.Since(start).Round(time.Microsecond))
 	})
+}
+
+func clientAddr(r *http.Request) string {
+	if behindProxy {
+		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+			last := fwd
+			if i := strings.LastIndexByte(fwd, ','); i >= 0 {
+				last = fwd[i+1:]
+			}
+			last = strings.TrimSpace(last)
+			if net.ParseIP(last) != nil {
+				return last
+			}
+		}
+	}
+	return r.RemoteAddr
+}
+
+func sanitizeLog(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 type logResponseWriter struct {
@@ -464,6 +506,34 @@ func serveFavicon(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
+type idleTimeoutReader struct {
+	r       io.Reader
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	if r.timeout > 0 {
+		_ = r.rc.SetReadDeadline(time.Now().Add(r.timeout))
+	}
+	return r.r.Read(p)
+}
+
+func newBodyReader(w http.ResponseWriter, body io.ReadCloser) io.ReadCloser {
+	rc := http.NewResponseController(w)
+	timed := struct {
+		io.Reader
+		io.Closer
+	}{
+		Reader: &idleTimeoutReader{r: body, rc: rc, timeout: uploadReadTimeout},
+		Closer: body,
+	}
+	if maxUploadSize > 0 {
+		return http.MaxBytesReader(w, timed, maxUploadSize)
+	}
+	return timed
+}
+
 func upload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -486,11 +556,8 @@ func upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body := io.Reader(r.Body)
-	if maxUploadSize > 0 {
-		body = http.MaxBytesReader(w, r.Body, maxUploadSize)
-	}
-	defer r.Body.Close()
+	body := newBodyReader(w, r.Body)
+	defer body.Close()
 
 	ct := r.Header.Get("Content-Type")
 	if ct == "" {
@@ -506,52 +573,133 @@ func upload(w http.ResponseWriter, r *http.Request) {
 }
 
 func uploadMultipart(w http.ResponseWriter, r *http.Request) {
-	if maxUploadSize > 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
-	}
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
-			uploadError(w, err)
-			return
-		}
+	r.Body = newBodyReader(w, r.Body)
+	defer r.Body.Close()
+
+	mr, err := r.MultipartReader()
+	if err != nil {
 		http.Error(w, "invalid multipart body", http.StatusBadRequest)
 		return
 	}
-	f, fh, err := r.FormFile("file")
-	if err != nil {
+
+	var (
+		tmpPath      string
+		size         int64
+		sawFile      bool
+		partFileName string
+		ct           string
+		formName     string
+		formExpires  string
+		formVis      string
+	)
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+				uploadError(w, err)
+				return
+			}
+			http.Error(w, "invalid multipart body", http.StatusBadRequest)
+			return
+		}
+		switch part.FormName() {
+		case "file":
+			if sawFile {
+				_, rerr := io.Copy(io.Discard, part)
+				_ = part.Close()
+				if rerr != nil {
+					if _, tooLarge := errors.AsType[*http.MaxBytesError](rerr); tooLarge {
+						uploadError(w, rerr)
+						return
+					}
+					http.Error(w, "invalid multipart body", http.StatusBadRequest)
+					return
+				}
+				continue
+			}
+			sawFile = true
+			partFileName = part.FileName()
+			ct = part.Header.Get("Content-Type")
+			tmpPath, size, err = writeTempUpload(part)
+			_ = part.Close()
+			if err != nil {
+				uploadError(w, err)
+				return
+			}
+		case "name", "expires", "visibility":
+			b, rerr := io.ReadAll(io.LimitReader(part, 1024))
+			_ = part.Close()
+			if rerr != nil {
+				if _, tooLarge := errors.AsType[*http.MaxBytesError](rerr); tooLarge {
+					uploadError(w, rerr)
+					return
+				}
+				http.Error(w, "invalid multipart body", http.StatusBadRequest)
+				return
+			}
+			switch part.FormName() {
+			case "name":
+				formName = string(b)
+			case "expires":
+				formExpires = string(b)
+			case "visibility":
+				formVis = string(b)
+			}
+		default:
+			_, rerr := io.Copy(io.Discard, part)
+			_ = part.Close()
+			if rerr != nil {
+				if _, tooLarge := errors.AsType[*http.MaxBytesError](rerr); tooLarge {
+					uploadError(w, rerr)
+					return
+				}
+				http.Error(w, "invalid multipart body", http.StatusBadRequest)
+				return
+			}
+		}
+	}
+
+	if !sawFile {
 		http.Error(w, "missing 'file' field", http.StatusBadRequest)
 		return
 	}
-	defer f.Close()
-
-	name := r.FormValue("name")
+	name := formName
 	if name == "" {
-		name = fh.Filename
+		name = partFileName
 	}
 	name = sanitizeName(name)
 	if name == "" {
 		http.Error(w, "empty file name", http.StatusBadRequest)
 		return
 	}
-	expires, err := parseExpires(r.FormValue("expires"))
+	expires, err := parseExpires(formExpires)
 	if err != nil {
 		http.Error(w, "invalid expires: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	visibility, err := parseVisibility(r.FormValue("visibility"))
+	visibility, err := parseVisibility(formVis)
 	if err != nil {
 		http.Error(w, "invalid visibility: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	ct := fh.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	resp, err := store(newMeta(r, name, ct, visibility), f, expires)
+	resp, err := commitUpload(tmpPath, size, newMeta(r, name, ct, visibility), expires)
 	if err != nil {
 		uploadError(w, err)
 		return
 	}
+	tmpPath = ""
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -564,6 +712,9 @@ func setupTus() (http.Handler, error) {
 		BasePath:                "/files/",
 		StoreComposer:           composer,
 		MaxSize:                 maxUploadSize,
+		DisableDownload:         true,
+		DisableConcatenation:    true,
+		Cors:                    &tushandler.CorsConfig{Disable: true},
 		RespectForwardedHeaders: behindProxy,
 		PreUploadCreateCallback: prepareTusUpload,
 		PreFinishResponseCallback: func(evt tushandler.HookEvent) (tushandler.HTTPResponse, error) {
@@ -579,6 +730,12 @@ func prepareTusUpload(evt tushandler.HookEvent) (tushandler.HTTPResponse, tushan
 		return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{},
 			tushandler.NewError("ERR_INVALID_VISIBILITY", "invalid visibility: "+err.Error(), http.StatusBadRequest)
 	}
+	if rawExpires := evt.Upload.MetaData["expires"]; rawExpires != "" {
+		if _, err := parseExpires(rawExpires); err != nil {
+			return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{},
+				tushandler.NewError("ERR_INVALID_EXPIRES", "invalid expires: "+err.Error(), http.StatusBadRequest)
+		}
+	}
 	who, _ := authenticate(&http.Request{Header: evt.HTTPRequest.Header})
 	metaData := tushandler.MetaData{"visibility": visibility, "owner_id": who.id, "owner_name": who.name}
 	for _, k := range []string{"filename", "filetype", "expires"} {
@@ -589,14 +746,59 @@ func prepareTusUpload(evt tushandler.HookEvent) (tushandler.HTTPResponse, tushan
 	return tushandler.HTTPResponse{}, tushandler.FileInfoChanges{MetaData: metaData}, nil
 }
 
+func validTusID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, "/\\.") && filepath.IsLocal(id+".info")
+}
+
+func readTusInfo(id string) (tushandler.FileInfo, error) {
+	var info tushandler.FileInfo
+	b, err := os.ReadFile(filepath.Join(tusDir, id+".info"))
+	if err != nil {
+		return info, err
+	}
+	err = json.Unmarshal(b, &info)
+	return info, err
+}
+
 func authedTus(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := authenticate(r); r.Method != http.MethodOptions && !ok {
+		who, ok := authenticate(r)
+		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if id := strings.Trim(r.URL.Path, "/"); id != "" {
+			if !validTusID(id) {
+				http.NotFound(w, r)
+				return
+			}
+			info, err := readTusInfo(id)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					http.NotFound(w, r)
+					return
+				}
+				internalError(w, err)
+				return
+			}
+			if !canManageOwner(who, ok, info.MetaData["owner_id"]) {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+type finalizedUpload struct {
+	Key        string    `json:"key"`
+	Name       string    `json:"name"`
+	URL        string    `json:"url"`
+	URLNamed   string    `json:"url_named"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Size       int64     `json:"size"`
+	Visibility string    `json:"visibility"`
+	OwnerID    string    `json:"owner_id,omitempty"`
 }
 
 func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
@@ -604,11 +806,9 @@ func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
 	if name == "" {
 		name = "upload.bin"
 	}
-	expires := defaultExpires
-	if s := info.MetaData["expires"]; s != "" {
-		if d, err := time.ParseDuration(s); err == nil && d > 0 {
-			expires = d
-		}
+	expires, err := parseExpires(info.MetaData["expires"])
+	if err != nil {
+		expires = defaultExpires
 	}
 	ct := info.MetaData["filetype"]
 	if ct == "" {
@@ -646,16 +846,17 @@ func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
 	}
 
 	mapPath := filepath.Join(tusDir, "done_"+info.ID+".json")
-	mapData, _ := json.Marshal(map[string]any{
-		"key":        key,
-		"name":       name,
-		"url":        fmt.Sprintf("%s/%s", baseURL, key),
-		"url_named":  fmt.Sprintf("%s/%s/%s", baseURL, key, urlEncode(name)),
-		"expires_at": m.ExpiresAt,
-		"size":       info.Size,
-		"visibility": m.Visibility,
+	mapData, _ := json.Marshal(finalizedUpload{
+		Key:        key,
+		Name:       name,
+		URL:        fmt.Sprintf("%s/%s", baseURL, key),
+		URLNamed:   fmt.Sprintf("%s/%s/%s", baseURL, key, urlEncode(name)),
+		ExpiresAt:  m.ExpiresAt,
+		Size:       info.Size,
+		Visibility: m.Visibility,
+		OwnerID:    m.OwnerID,
 	})
-	if err := os.WriteFile(mapPath, mapData, 0o644); err != nil {
+	if err := os.WriteFile(mapPath, mapData, 0o600); err != nil {
 		log.Printf("finalize: write mapping: %v", err)
 	}
 
@@ -668,14 +869,22 @@ func finalizeTus(info tushandler.FileInfo) (tushandler.HTTPResponse, error) {
 }
 
 func finalize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	id := strings.TrimPrefix(r.URL.Path, "/finalize/")
-	if id == "" || strings.ContainsAny(id, "/\\.") {
+	if !validTusID(id) {
 		http.Error(w, "invalid id", http.StatusBadRequest)
 		return
 	}
+	who, ok := authenticate(r)
 	mapPath := filepath.Join(tusDir, "done_"+id+".json")
+
+	mu.Lock()
 	b, err := os.ReadFile(mapPath)
 	if err != nil {
+		mu.Unlock()
 		if errors.Is(err, os.ErrNotExist) {
 			http.Error(w, "not ready yet", http.StatusNotFound)
 			return
@@ -683,9 +892,22 @@ func finalize(w http.ResponseWriter, r *http.Request) {
 		internalError(w, err)
 		return
 	}
+	var done finalizedUpload
+	if err := json.Unmarshal(b, &done); err != nil {
+		mu.Unlock()
+		internalError(w, err)
+		return
+	}
+	if !canManageOwner(who, ok, done.OwnerID) {
+		mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
 	_ = os.Remove(mapPath)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_, _ = w.Write(b)
+	mu.Unlock()
+
+	done.OwnerID = ""
+	writeJSON(w, http.StatusOK, done)
 }
 
 func newMeta(r *http.Request, name, contentType, visibility string) meta {
@@ -693,7 +915,26 @@ func newMeta(r *http.Request, name, contentType, visibility string) meta {
 	return meta{Name: name, ContentType: contentType, OwnerID: who.id, OwnerName: who.name, Visibility: visibility}
 }
 
-func store(m meta, body io.Reader, expires time.Duration) (*uploadResponse, error) {
+func writeTempUpload(body io.Reader) (string, int64, error) {
+	tmp, err := os.CreateTemp(tusDir, "upload-*")
+	if err != nil {
+		return "", 0, err
+	}
+	tmpPath := tmp.Name()
+	n, err := io.Copy(tmp, body)
+	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, err
+	}
+	return tmpPath, n, nil
+}
+
+func commitUpload(tmpPath string, size int64, m meta, expires time.Duration) (*uploadResponse, error) {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -703,37 +944,39 @@ func store(m meta, body io.Reader, expires time.Duration) (*uploadResponse, erro
 	}
 	m.Key = key
 	dataPath := filepath.Join(dataDir, key)
-	out, err := os.Create(dataPath)
-	if err != nil {
-		return nil, err
-	}
-	n, err := io.Copy(out, body)
-	if err != nil {
-		out.Close()
-		os.Remove(dataPath)
-		return nil, err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(dataPath)
+	if err := os.Rename(tmpPath, dataPath); err != nil {
 		return nil, err
 	}
 
 	now := time.Now().UTC()
-	m.Size, m.CreatedAt, m.ExpiresAt = n, now, now.Add(expires)
+	m.Size, m.CreatedAt, m.ExpiresAt = size, now, now.Add(expires)
 	if err := writeMeta(key, m); err != nil {
-		os.Remove(dataPath)
+		_ = os.Remove(dataPath)
 		return nil, err
 	}
 	return &uploadResponse{
 		Success:    true,
 		Key:        key,
 		Name:       m.Name,
-		Size:       n,
+		Size:       size,
 		URL:        fmt.Sprintf("%s/%s", baseURL, key),
 		URLNamed:   fmt.Sprintf("%s/%s/%s", baseURL, key, urlEncode(m.Name)),
 		ExpiresAt:  m.ExpiresAt,
 		Visibility: m.Visibility,
 	}, nil
+}
+
+func store(m meta, body io.Reader, expires time.Duration) (*uploadResponse, error) {
+	tmpPath, n, err := writeTempUpload(body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := commitUpload(tmpPath, n, m, expires)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+	return resp, nil
 }
 
 func download(w http.ResponseWriter, r *http.Request, key string) {
@@ -849,7 +1092,8 @@ func list(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		if now.After(m.ExpiresAt) || (!who.admin && m.OwnerID != who.id) {
+		mine := ownsID(who, m.OwnerID)
+		if now.After(m.ExpiresAt) || (!who.admin && !mine) {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -862,7 +1106,7 @@ func list(w http.ResponseWriter, r *http.Request) {
 			"url_named":  fmt.Sprintf("%s/%s/%s", baseURL, m.Key, urlEncode(m.Name)),
 			"owner_name": m.OwnerName,
 			"visibility": m.visibility(),
-			"mine":       m.OwnerID == who.id,
+			"mine":       mine,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"count": len(out), "files": out})
@@ -939,9 +1183,12 @@ func janitor() {
 }
 
 func sweep() {
+	sweepAt(time.Now())
+}
+
+func sweepAt(now time.Time) {
 	mu.Lock()
 	defer mu.Unlock()
-	now := time.Now()
 
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
@@ -971,15 +1218,33 @@ func sweep() {
 		return
 	}
 	for _, e := range tusEntries {
-		if !strings.HasPrefix(e.Name(), "done_") {
-			continue
-		}
+		name := e.Name()
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		if now.Sub(info.ModTime()) > time.Hour {
-			_ = os.Remove(filepath.Join(tusDir, e.Name()))
+		if strings.HasPrefix(name, "done_") {
+			if now.Sub(info.ModTime()) > time.Hour {
+				_ = os.Remove(filepath.Join(tusDir, name))
+			}
+			continue
+		}
+		if id, ok := strings.CutSuffix(name, ".info"); ok {
+			lastMod := info.ModTime()
+			dataPath := filepath.Join(tusDir, id)
+			if st, err := os.Stat(dataPath); err == nil && st.ModTime().After(lastMod) {
+				lastMod = st.ModTime()
+			}
+			if now.Sub(lastMod) > tusUploadMaxIdle {
+				_ = os.Remove(dataPath)
+				_ = os.Remove(filepath.Join(tusDir, name))
+			}
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(tusDir, name+".info")); errors.Is(err, os.ErrNotExist) {
+			if now.Sub(info.ModTime()) > tusUploadMaxIdle {
+				_ = os.Remove(filepath.Join(tusDir, name))
+			}
 		}
 	}
 }
@@ -1029,16 +1294,42 @@ func readMetaUnlocked(key string) (meta, error) {
 	return m, err
 }
 
+func parseDuration(s string) (time.Duration, error) {
+	before, after, ok := strings.Cut(s, "d")
+	if !ok {
+		return time.ParseDuration(s)
+	}
+	if before == "" || strings.Contains(after, "d") {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	days, err := strconv.ParseUint(before, 10, 64)
+	if err != nil || days > 100000 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	d := time.Duration(days) * 24 * time.Hour
+	if after == "" {
+		return d, nil
+	}
+	rest, err := time.ParseDuration(after)
+	if err != nil || rest < 0 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return d + rest, nil
+}
+
 func parseExpires(s string) (time.Duration, error) {
 	if s == "" {
 		return defaultExpires, nil
 	}
-	d, err := time.ParseDuration(s)
+	d, err := parseDuration(s)
 	if err != nil {
 		return 0, err
 	}
 	if d <= 0 {
 		return 0, errors.New("must be greater than 0")
+	}
+	if maxExpires > 0 && d > maxExpires {
+		return 0, fmt.Errorf("exceeds maximum (%s)", maxExpires)
 	}
 	return d, nil
 }

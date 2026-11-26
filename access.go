@@ -92,8 +92,16 @@ func (m meta) visibility() string {
 	return m.Visibility
 }
 
+func ownsID(who identity, ownerID string) bool {
+	return who.id != "" && who.id == ownerID
+}
+
+func canManageOwner(who identity, authenticated bool, ownerID string) bool {
+	return authenticated && (who.admin || ownsID(who, ownerID))
+}
+
 func canManage(who identity, authenticated bool, m meta) bool {
-	return authenticated && (who.admin || who.id == m.OwnerID)
+	return canManageOwner(who, authenticated, m.OwnerID)
 }
 
 func canRead(who identity, authenticated bool, m meta) bool {
