@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -11,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,10 +40,12 @@ func setupTestServer(t *testing.T) *testEnv {
 
 	defaultExpires = time.Hour
 	maxExpires = 7 * 24 * time.Hour
-	maxUploadSize = 4096
+	maxUploadSize = 65536
 	uploadToken = "admin-token"
 	defaultVisibility = visibilityUsers
 	behindProxy = true
+	contentBaseURL = ""
+	resetAuthStateForTests()
 
 	oidcLogin = &oidcAuth{
 		clientID:   "tmpshare-test",
@@ -420,5 +425,478 @@ func TestClientAddrAndLogSanitization(t *testing.T) {
 		if strings.HasPrefix(line, "FORGED_ADMIN_LINE") {
 			t.Fatalf("newline log injection succeeded:\n%s", logText)
 		}
+	}
+}
+
+func buildTestZip(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestInPlaceRevisionsAndTusReplace(t *testing.T) {
+	env := setupTestServer(t)
+
+	putV1 := sessionReq(t, http.MethodPut, env.srv.URL+"/u/doc.html?visibility=users&channel=rw", env.alice, strings.NewReader("<h1>v1</h1>"))
+	resV1, err := http.DefaultClient.Do(putV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up1 uploadResponse
+	if err := json.NewDecoder(resV1.Body).Decode(&up1); err != nil {
+		t.Fatal(err)
+	}
+	_ = resV1.Body.Close()
+	if resV1.StatusCode != http.StatusOK || up1.Rev != 1 || up1.Channel != "rw" {
+		t.Fatalf("unexpected v1 response: status=%d up=%+v", resV1.StatusCode, up1)
+	}
+
+	getV1, err := http.DefaultClient.Do(sessionReq(t, http.MethodGet, up1.URLNamed, env.mallory, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyV1, _ := io.ReadAll(getV1.Body)
+	_ = getV1.Body.Close()
+	if getV1.StatusCode != http.StatusOK || string(bodyV1) != "<h1>v1</h1>" {
+		t.Fatalf("unexpected v1 body=%q status=%d", string(bodyV1), getV1.StatusCode)
+	}
+	if !strings.HasPrefix(getV1.Header.Get("Content-Disposition"), "inline;") {
+		t.Fatalf("expected inline disposition for html, got %q", getV1.Header.Get("Content-Disposition"))
+	}
+	if getV1.Header.Get("ETag") != `"r1"` || !strings.Contains(getV1.Header.Get("Link"), "/ch/"+up1.Key) {
+		t.Fatalf("missing revision/channel headers: ETag=%q Link=%q", getV1.Header.Get("ETag"), getV1.Header.Get("Link"))
+	}
+	if !strings.Contains(getV1.Header.Get("Content-Security-Policy"), "/ch/"+up1.Key) {
+		t.Fatalf("expected scoped CSP on html share, got %q", getV1.Header.Get("Content-Security-Policy"))
+	}
+
+	malloryRev := sessionReq(t, http.MethodPut, env.srv.URL+"/u/"+up1.Key+"/doc.html", env.mallory, strings.NewReader("<h1>hijack</h1>"))
+	resMal, err := http.DefaultClient.Do(malloryRev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resMal.Body.Close()
+	if resMal.StatusCode != http.StatusNotFound {
+		t.Fatalf("mallory replace got %d, want 404", resMal.StatusCode)
+	}
+
+	aliceRev := sessionReq(t, http.MethodPut, env.srv.URL+"/u/"+up1.Key+"/doc.html", env.alice, strings.NewReader("<h1>v2</h1>"))
+	resV2, err := http.DefaultClient.Do(aliceRev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up2 uploadResponse
+	if err := json.NewDecoder(resV2.Body).Decode(&up2); err != nil {
+		t.Fatal(err)
+	}
+	_ = resV2.Body.Close()
+	if resV2.StatusCode != http.StatusOK || up2.Key != up1.Key || up2.Rev != 2 || up2.Channel != "rw" {
+		t.Fatalf("unexpected v2 response: status=%d up=%+v", resV2.StatusCode, up2)
+	}
+
+	metaHdr := fmt.Sprintf("filename %s,replace %s",
+		base64.StdEncoding.EncodeToString([]byte("doc.html")),
+		base64.StdEncoding.EncodeToString([]byte(up1.Key)),
+	)
+	tusCreate := sessionReq(t, http.MethodPost, env.srv.URL+"/files/", env.alice, nil)
+	tusCreate.Header.Set("Tus-Resumable", "1.0.0")
+	tusCreate.Header.Set("Upload-Length", "11")
+	tusCreate.Header.Set("Upload-Metadata", metaHdr)
+	resCreate, err := http.DefaultClient.Do(tusCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resCreate.Body.Close()
+	if resCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("tus replace create status=%d", resCreate.StatusCode)
+	}
+	locParts := strings.Split(strings.TrimRight(resCreate.Header.Get("Location"), "/"), "/")
+	tusID := locParts[len(locParts)-1]
+
+	tusPatch := sessionReq(t, http.MethodPatch, env.srv.URL+"/files/"+tusID, env.alice, strings.NewReader("<h1>v3</h1>"))
+	tusPatch.Header.Set("Tus-Resumable", "1.0.0")
+	tusPatch.Header.Set("Content-Type", "application/offset+octet-stream")
+	tusPatch.Header.Set("Upload-Offset", "0")
+	resPatch, err := http.DefaultClient.Do(tusPatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resPatch.Body.Close()
+
+	resFin, err := http.DefaultClient.Do(sessionReq(t, http.MethodPost, env.srv.URL+"/finalize/"+tusID, env.alice, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fin finalizedUpload
+	if err := json.NewDecoder(resFin.Body).Decode(&fin); err != nil {
+		t.Fatal(err)
+	}
+	_ = resFin.Body.Close()
+	if resFin.StatusCode != http.StatusOK || fin.Key != up1.Key || fin.Rev != 3 {
+		t.Fatalf("unexpected tus finalize replace: status=%d fin=%+v", resFin.StatusCode, fin)
+	}
+
+	getV3, err := http.DefaultClient.Do(sessionReq(t, http.MethodGet, up1.URLNamed, env.mallory, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyV3, _ := io.ReadAll(getV3.Body)
+	_ = getV3.Body.Close()
+	if string(bodyV3) != "<h1>v3</h1>" || getV3.Header.Get("ETag") != `"r3"` {
+		t.Fatalf("unexpected v3 content=%q ETag=%q", string(bodyV3), getV3.Header.Get("ETag"))
+	}
+}
+
+func TestZipUnpackStripRootAndDownloadRaw(t *testing.T) {
+	env := setupTestServer(t)
+
+	archive := buildTestZip(t, map[string]string{
+		"bundle-root/guide.html":         "<!doctype html><title>Guide</title>",
+		"bundle-root/mockups/login.html": "<!doctype html><title>Login</title>",
+		"bundle-root/mockups/app.css":    "body { margin: 0; }",
+	})
+	putZip := sessionReq(t, http.MethodPut, env.srv.URL+"/u/bundle.zip?unpack=1&visibility=public", env.alice, bytes.NewReader(archive))
+	resZip, err := http.DefaultClient.Do(putZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up uploadResponse
+	if err := json.NewDecoder(resZip.Body).Decode(&up); err != nil {
+		t.Fatal(err)
+	}
+	_ = resZip.Body.Close()
+	if resZip.StatusCode != http.StatusOK || !up.Unpack {
+		t.Fatalf("unpack upload failed: status=%d up=%+v", resZip.StatusCode, up)
+	}
+
+	resEntry, err := http.Get(env.srv.URL + "/" + up.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryBytes, _ := io.ReadAll(resEntry.Body)
+	_ = resEntry.Body.Close()
+	if resEntry.StatusCode != http.StatusOK || !strings.Contains(string(entryBytes), "<title>Guide</title>") {
+		t.Fatalf("unexpected unpacked entry status=%d body=%q", resEntry.StatusCode, string(entryBytes))
+	}
+
+	resSub, err := http.Get(env.srv.URL + "/" + up.Key + "/mockups/app.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subBytes, _ := io.ReadAll(resSub.Body)
+	_ = resSub.Body.Close()
+	if resSub.StatusCode != http.StatusOK || string(subBytes) != "body { margin: 0; }" || !strings.HasPrefix(resSub.Header.Get("Content-Type"), "text/css") {
+		t.Fatalf("unexpected unpacked css status=%d ct=%q body=%q", resSub.StatusCode, resSub.Header.Get("Content-Type"), string(subBytes))
+	}
+
+	resRaw, err := http.Get(env.srv.URL + "/" + up.Key + "?download=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, _ := io.ReadAll(resRaw.Body)
+	_ = resRaw.Body.Close()
+	if resRaw.StatusCode != http.StatusOK || !bytes.Equal(rawBytes, archive) || !strings.HasPrefix(resRaw.Header.Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("unexpected raw zip download status=%d disp=%q len=%d", resRaw.StatusCode, resRaw.Header.Get("Content-Disposition"), len(rawBytes))
+	}
+
+	badZip := buildTestZip(t, map[string]string{"../escape.txt": "nope"})
+	resBad, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/u/bad.zip?unpack=1", env.alice, bytes.NewReader(badZip)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resBad.Body.Close()
+	if resBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unsafe zip got %d, want 400", resBad.StatusCode)
+	}
+}
+
+func TestChannelSlotsLongPollAndSSE(t *testing.T) {
+	env := setupTestServer(t)
+
+	resUp, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/u/review.html?visibility=users", env.alice, strings.NewReader("<p>doc</p>")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up uploadResponse
+	_ = json.NewDecoder(resUp.Body).Decode(&up)
+	_ = resUp.Body.Close()
+
+	resForbiddenSlot, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/ch/"+up.Key+"/data/comments.yaml", env.mallory, strings.NewReader("comments: []\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resForbiddenSlot.Body.Close()
+	if resForbiddenSlot.StatusCode != http.StatusForbidden {
+		t.Fatalf("mallory write on ro channel got %d, want 403", resForbiddenSlot.StatusCode)
+	}
+
+	patchReq := sessionReq(t, http.MethodPatch, env.srv.URL+"/api/"+up.Key, env.alice, strings.NewReader(`{"channel":"rw","expires":"48h"}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	resPatch, err := http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resPatch.Body.Close()
+	if resPatch.StatusCode != http.StatusOK {
+		t.Fatalf("patch channel=rw failed with %d", resPatch.StatusCode)
+	}
+
+	resWrite1, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/ch/"+up.Key+"/data/comments.yaml", env.mallory, strings.NewReader("document: review.md\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resWrite1.Body.Close()
+	if resWrite1.StatusCode != http.StatusOK {
+		t.Fatalf("mallory write on rw channel failed with %d", resWrite1.StatusCode)
+	}
+
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer sseCancel()
+	sseReq := sessionReq(t, http.MethodGet, env.srv.URL+"/ch/"+up.Key+"/events", env.alice, nil).WithContext(sseCtx)
+	sseRes, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseRes.Body.Close()
+	sseReader := bufio.NewReader(sseRes.Body)
+	firstLine, err := sseReader.ReadString('\n')
+	if err != nil || strings.TrimSpace(firstLine) != "event: state" {
+		t.Fatalf("expected initial SSE event: state, got %q err=%v", firstLine, err)
+	}
+
+	waitCh := make(chan map[string]any, 1)
+	go func() {
+		wReq := sessionReq(t, http.MethodGet, env.srv.URL+"/ch/"+up.Key+"?wait_data=1&timeout=4s", env.alice, nil)
+		wRes, wErr := http.DefaultClient.Do(wReq)
+		if wErr != nil {
+			waitCh <- nil
+			return
+		}
+		defer wRes.Body.Close()
+		var state map[string]any
+		_ = json.NewDecoder(wRes.Body).Decode(&state)
+		waitCh <- state
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	resWrite2, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/ch/"+up.Key+"/data/comments.yaml", env.mallory, strings.NewReader("finished: true\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resWrite2.Body.Close()
+
+	state := <-waitCh
+	if state == nil || int64(state["data_rev"].(float64)) != 2 || int64(state["rev"].(float64)) != 1 {
+		t.Fatalf("unexpected long-poll state: %+v", state)
+	}
+
+	sawDataEvent := false
+	for range 10 {
+		line, rerr := sseReader.ReadString('\n')
+		if rerr != nil {
+			break
+		}
+		if strings.TrimSpace(line) == "event: data" {
+			sawDataEvent = true
+			break
+		}
+	}
+	if !sawDataEvent {
+		t.Fatalf("did not receive SSE event: data")
+	}
+
+	resSlot, err := http.DefaultClient.Do(sessionReq(t, http.MethodGet, env.srv.URL+"/ch/"+up.Key+"/data/comments.yaml", env.alice, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slotBody, _ := io.ReadAll(resSlot.Body)
+	_ = resSlot.Body.Close()
+	if string(slotBody) != "finished: true\n" {
+		t.Fatalf("unexpected slot content=%q", string(slotBody))
+	}
+}
+
+func TestPasswordProtectionPatchAndTokenSessionCookie(t *testing.T) {
+	env := setupTestServer(t)
+
+	badLogin, err := http.Post(env.srv.URL+"/auth", "application/json", strings.NewReader(`{"token":"wrong"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badLogin.Body.Close()
+	if badLogin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad token login got %d, want 401", badLogin.StatusCode)
+	}
+
+	goodLogin, err := http.Post(env.srv.URL+"/auth", "application/json", strings.NewReader(`{"token":"admin-token"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = goodLogin.Body.Close()
+	if goodLogin.StatusCode != http.StatusOK {
+		t.Fatalf("valid token login got %d, want 200", goodLogin.StatusCode)
+	}
+	var tokCookie *http.Cookie
+	for _, c := range goodLogin.Cookies() {
+		if c.Name == tokenCookieName {
+			tokCookie = c
+		}
+	}
+	if tokCookie == nil || !tokCookie.HttpOnly {
+		t.Fatalf("missing HttpOnly token session cookie: %+v", tokCookie)
+	}
+
+	authedListReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/list", nil)
+	authedListReq.AddCookie(tokCookie)
+	resListCookie, err := http.DefaultClient.Do(authedListReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resListCookie.Body.Close()
+	if resListCookie.StatusCode != http.StatusOK {
+		t.Fatalf("token cookie /list got %d, want 200", resListCookie.StatusCode)
+	}
+
+	logoutReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/auth/logout", nil)
+	logoutReq.AddCookie(tokCookie)
+	resLogout, err := http.DefaultClient.Do(logoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resLogout.Body.Close()
+
+	afterLogoutReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/list", nil)
+	afterLogoutReq.AddCookie(tokCookie)
+	resAfterLogout, err := http.DefaultClient.Do(afterLogoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resAfterLogout.Body.Close()
+	if resAfterLogout.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked token cookie /list got %d, want 401", resAfterLogout.StatusCode)
+	}
+
+	resUp, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/u/secret.txt?visibility=public", env.alice, strings.NewReader("classified")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up uploadResponse
+	_ = json.NewDecoder(resUp.Body).Decode(&up)
+	_ = resUp.Body.Close()
+
+	patchPwd := sessionReq(t, http.MethodPatch, env.srv.URL+"/api/"+up.Key, env.alice, strings.NewReader(`{"password":"correct-horse","expires":"2d"}`))
+	patchPwd.Header.Set("Content-Type", "application/json")
+	resPatchPwd, err := http.DefaultClient.Do(patchPwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchBody, _ := io.ReadAll(resPatchPwd.Body)
+	_ = resPatchPwd.Body.Close()
+	if resPatchPwd.StatusCode != http.StatusOK || strings.Contains(string(patchBody), "password_hash") || strings.Contains(string(patchBody), "correct-horse") {
+		t.Fatalf("unexpected patch password response status=%d body=%s", resPatchPwd.StatusCode, string(patchBody))
+	}
+
+	resPrompt, err := http.Get(up.URLNamed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptHTML, _ := io.ReadAll(resPrompt.Body)
+	_ = resPrompt.Body.Close()
+	if resPrompt.StatusCode != http.StatusUnauthorized || !strings.Contains(string(promptHTML), "Partage protégé par mot de passe") {
+		t.Fatalf("expected 401 HTML unlock prompt, got status=%d body=%q", resPrompt.StatusCode, string(promptHTML))
+	}
+
+	hdrReq, _ := http.NewRequest(http.MethodGet, up.URLNamed, nil)
+	hdrReq.Header.Set("X-Share-Password", "correct-horse")
+	resHdr, err := http.DefaultClient.Do(hdrReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrBody, _ := io.ReadAll(resHdr.Body)
+	_ = resHdr.Body.Close()
+	if resHdr.StatusCode != http.StatusOK || string(hdrBody) != "classified" {
+		t.Fatalf("header password unlock failed status=%d body=%q", resHdr.StatusCode, string(hdrBody))
+	}
+
+	noRedir := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	form := url.Values{"password": {"correct-horse"}, "next": {"/" + up.Key + "/secret.txt"}}
+	resUnlock, err := noRedir.PostForm(env.srv.URL+"/"+up.Key+"/unlock", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resUnlock.Body.Close()
+	if resUnlock.StatusCode != http.StatusSeeOther {
+		t.Fatalf("unlock form status=%d, want 303", resUnlock.StatusCode)
+	}
+	var unlockCookie *http.Cookie
+	for _, c := range resUnlock.Cookies() {
+		if c.Name == unlockCookieName {
+			unlockCookie = c
+		}
+	}
+	if unlockCookie == nil || !unlockCookie.HttpOnly {
+		t.Fatalf("missing HttpOnly unlock cookie: %+v", unlockCookie)
+	}
+
+	cookieGet, _ := http.NewRequest(http.MethodGet, up.URLNamed, nil)
+	cookieGet.AddCookie(unlockCookie)
+	resCookieGet, err := http.DefaultClient.Do(cookieGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resCookieGet.Body.Close()
+	if resCookieGet.StatusCode != http.StatusOK {
+		t.Fatalf("unlocked cookie GET status=%d, want 200", resCookieGet.StatusCode)
+	}
+
+	rotatePwd := sessionReq(t, http.MethodPatch, env.srv.URL+"/api/"+up.Key, env.alice, strings.NewReader(`{"password":"new-password"}`))
+	rotatePwd.Header.Set("Content-Type", "application/json")
+	resRot, err := http.DefaultClient.Do(rotatePwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resRot.Body.Close()
+
+	staleGet, _ := http.NewRequest(http.MethodGet, up.URLNamed, nil)
+	staleGet.AddCookie(unlockCookie)
+	resStale, err := http.DefaultClient.Do(staleGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resStale.Body.Close()
+	if resStale.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("stale unlock cookie after password rotation got %d, want 401", resStale.StatusCode)
+	}
+
+	clearPwd := sessionReq(t, http.MethodPatch, env.srv.URL+"/api/"+up.Key, env.alice, strings.NewReader(`{"password":""}`))
+	clearPwd.Header.Set("Content-Type", "application/json")
+	resClear, err := http.DefaultClient.Do(clearPwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resClear.Body.Close()
+
+	resOpen, err := http.Get(up.URLNamed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resOpen.Body.Close()
+	if resOpen.StatusCode != http.StatusOK {
+		t.Fatalf("cleared password GET got %d, want 200", resOpen.StatusCode)
 	}
 }
