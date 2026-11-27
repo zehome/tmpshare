@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"embed"
 	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,8 +132,34 @@ var (
 
 	buildVersion = "dev"
 
+	assetVersion string
+	renderedIdx  []byte
+
 	mu sync.Mutex
 )
+
+func init() {
+	h := sha256.New()
+	for _, name := range []string{"web/index.html", "web/vendor/app.js", "web/favicon.svg"} {
+		b, _ := webFS.ReadFile(name)
+		h.Write(b)
+	}
+	assetVersion = hex.EncodeToString(h.Sum(nil))[:12]
+
+	raw, err := webFS.ReadFile("web/index.html")
+	if err == nil {
+		for _, target := range []string{
+			"/vendor/app.js",
+			"/favicon.svg",
+			"/static/fonts/montserrat.woff2",
+			"/static/fonts/montserrat-italic.woff2",
+			"/static/fonts/jetbrains-mono.woff2",
+		} {
+			raw = bytes.ReplaceAll(raw, []byte(target), []byte(target+"?v="+assetVersion))
+		}
+		renderedIdx = raw
+	}
+}
 
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -506,15 +535,14 @@ func root(w http.ResponseWriter, r *http.Request) {
 }
 
 func serveIndex(w http.ResponseWriter, _ *http.Request) {
-	b, err := webFS.ReadFile("web/index.html")
-	if err != nil {
-		internalError(w, err)
+	if len(renderedIdx) == 0 {
+		internalError(w, errors.New("missing embedded index.html"))
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Security-Policy", indexCSP)
-	_, _ = w.Write(b)
+	_, _ = w.Write(renderedIdx)
 }
 
 func serveAssets(fileServer http.Handler) http.Handler {
@@ -523,7 +551,11 @@ func serveAssets(fileServer http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		if r.URL.Query().Get("v") == assetVersion {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		fileServer.ServeHTTP(w, r)
 	})
 }
@@ -551,14 +583,18 @@ func uploadError(w http.ResponseWriter, err error) {
 	internalError(w, err)
 }
 
-func serveFavicon(w http.ResponseWriter, _ *http.Request) {
+func serveFavicon(w http.ResponseWriter, r *http.Request) {
 	b, err := webFS.ReadFile("web/favicon.svg")
 	if err != nil {
-		http.NotFound(w, nil)
+		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "image/svg+xml")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	if r != nil && r.URL.Query().Get("v") == assetVersion {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	_, _ = w.Write(b)
 }
 

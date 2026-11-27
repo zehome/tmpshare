@@ -900,3 +900,36 @@ func TestPasswordProtectionPatchAndTokenSessionCookie(t *testing.T) {
 		t.Fatalf("cleared password GET got %d, want 200", resOpen.StatusCode)
 	}
 }
+
+func TestIndexAssetCacheBusting(t *testing.T) {
+	env := setupTestServer(t)
+
+	resIdx, err := http.Get(env.srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxBody, _ := io.ReadAll(resIdx.Body)
+	_ = resIdx.Body.Close()
+	wantScript := "/vendor/app.js?v=" + assetVersion
+	if !strings.Contains(string(idxBody), wantScript) {
+		t.Fatalf("expected cache-busted %q in index.html", wantScript)
+	}
+
+	resVer, err := http.Get(env.srv.URL + wantScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resVer.Body.Close()
+	if resVer.StatusCode != http.StatusOK || !strings.Contains(resVer.Header.Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected immutable Cache-Control on versioned asset, got %q", resVer.Header.Get("Cache-Control"))
+	}
+
+	resUnver, err := http.Get(env.srv.URL + "/vendor/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resUnver.Body.Close()
+	if resUnver.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("expected no-cache on unversioned asset, got %q", resUnver.Header.Get("Cache-Control"))
+	}
+}

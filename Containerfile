@@ -14,9 +14,10 @@ WORKDIR /src
 RUN apk add --no-cache ca-certificates
 COPY go.mod go.sum ./
 RUN go mod download
+ARG VERSION=dev
 COPY *.go ./
 COPY --from=web /src/web ./web
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/tmpshare .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.buildVersion=${VERSION}" -o /out/tmpshare .
 RUN mkdir -m 1777 /out/tmp
 
 # ---------- Stage 3 : runtime ----------

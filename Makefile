@@ -31,7 +31,7 @@ run: build
 
 # Image OCI (podman ou docker selon ce qui est disponible).
 image:
-	$(CONTAINER_ENGINE) build -f Containerfile -t $(IMAGE):$(IMAGE_TAG) -t $(IMAGE):latest .
+	$(CONTAINER_ENGINE) build --build-arg VERSION=$(IMAGE_TAG) -f Containerfile -t $(IMAGE):$(IMAGE_TAG) -t $(IMAGE):latest .
 
 clean:
 	rm -rf node_modules web/vendor tmpshare
