@@ -591,6 +591,9 @@ func TestZipUnpackStripRootAndDownloadRaw(t *testing.T) {
 	if resEntry.StatusCode != http.StatusOK || !strings.Contains(string(entryBytes), "<title>Guide</title>") {
 		t.Fatalf("unexpected unpacked entry status=%d body=%q", resEntry.StatusCode, string(entryBytes))
 	}
+	if !strings.Contains(resEntry.Header.Get("Content-Security-Policy"), "'wasm-unsafe-eval'") {
+		t.Fatalf("expected wasm-unsafe-eval in unpacked html CSP, got %q", resEntry.Header.Get("Content-Security-Policy"))
+	}
 
 	resSub, err := http.Get(env.srv.URL + "/" + up.Key + "/mockups/app.css")
 	if err != nil {

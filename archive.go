@@ -266,7 +266,7 @@ func setShareHeaders(w http.ResponseWriter, r *http.Request, m meta, contentType
 		chPrefix := chURL + "/"
 		sharePrefix := origin + "/" + m.Key + "/"
 		csp := fmt.Sprintf(
-			"default-src 'self' 'unsafe-inline' data: blob:; connect-src %s %s %s; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action %s",
+			"default-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob:; connect-src %s %s %s; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action %s",
 			chURL, chPrefix, sharePrefix, sharePrefix,
 		)
 		w.Header().Set("Content-Security-Policy", csp)
