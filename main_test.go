@@ -748,9 +748,11 @@ func TestPasswordProtectionPatchAndTokenSessionCookie(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var authPayload map[string]any
+	_ = json.NewDecoder(goodLogin.Body).Decode(&authPayload)
 	_ = goodLogin.Body.Close()
-	if goodLogin.StatusCode != http.StatusOK {
-		t.Fatalf("valid token login got %d, want 200", goodLogin.StatusCode)
+	if goodLogin.StatusCode != http.StatusOK || authPayload["max_expires"] != "7d" {
+		t.Fatalf("valid token login got %d payload=%+v", goodLogin.StatusCode, authPayload)
 	}
 	var tokCookie *http.Cookie
 	for _, c := range goodLogin.Cookies() {

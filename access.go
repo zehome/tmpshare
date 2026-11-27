@@ -170,6 +170,7 @@ func authStatusPayload(who identity) map[string]any {
 		"methods":            methods,
 		"default_visibility": defaultVisibility,
 		"default_expires":    formatCompactDuration(defaultExpires),
+		"max_expires":        formatCompactDuration(maxExpires),
 	}
 }
 

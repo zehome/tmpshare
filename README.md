@@ -15,28 +15,138 @@ footer: tmpshare · documentation
 
 ## Shell setup
 
-Add these two helpers to `~/.bashrc` or `~/.zshrc`:
+Add these helpers to `~/.bashrc` or `~/.zshrc`:
 
 ```sh
 export TMPSHARE_URL="https://tmpshare.example.com"
 export TMPSHARE_TOKEN="…"
 
 tmpshare() {
-  curl -T "$1" -H "X-Auth-Token: $TMPSHARE_TOKEN" \
-    "$TMPSHARE_URL/u/$(basename "$1")"
+  local file="" exp="" vis="" pw="" ch="" raw=0 q name
+  local -a hdrs=(-H "X-Auth-Token: $TMPSHARE_TOKEN")
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -e|--expires) exp="${2:?missing value for $1}"; shift 2 ;;
+      -v|--visibility) vis="${2:?missing value for $1}"; shift 2 ;;
+      --public|--users|--private) vis="${1#--}"; shift ;;
+      -p|--password) pw="${2:?missing value for $1}"; shift 2 ;;
+      -w|--rw) ch="rw"; shift ;;
+      -r|--raw) raw=1; shift ;;
+      -h|--help)
+        printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\n' >&2
+        return 0 ;;
+      --) shift; break ;;
+      -*) printf 'tmpshare: unknown option: %s\n' "$1" >&2; return 2 ;;
+      *)
+        if [ -z "$file" ]; then file="$1"
+        elif [ -z "$exp" ]; then exp="$1"
+        else printf 'tmpshare: unexpected argument: %s\n' "$1" >&2; return 2
+        fi
+        shift ;;
+    esac
+  done
+  [ -z "$file" ] && [ $# -gt 0 ] && { file="$1"; shift; }
+  [ -z "$exp" ] && [ $# -gt 0 ] && exp="$1"
+  if [ -z "$file" ]; then
+    printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\n' >&2
+    return 2
+  fi
+  if [ ! -f "$file" ]; then
+    printf 'tmpshare: file not found: %s\n' "$file" >&2
+    return 1
+  fi
+  if [ -z "$exp" ]; then
+    if [ -t 0 ]; then
+      printf 'Retention — 1) 1h  2) 24h  3) 7d  4) 30d  or custom [7d]: ' >&2
+      read -r exp || return 1
+      case "$exp" in
+        "") exp="7d" ;;
+        1) exp="1h" ;;
+        2) exp="24h" ;;
+        3) exp="7d" ;;
+        4) exp="30d" ;;
+      esac
+    else
+      exp="7d"
+    fi
+  fi
+  q="?expires=$exp"
+  case "$file" in
+    *.zip|*.ZIP) [ "$raw" -eq 0 ] && q="${q}&unpack=1" ;;
+  esac
+  [ -n "$vis" ] && q="${q}&visibility=$vis"
+  [ -n "$ch" ] && q="${q}&channel=$ch"
+  [ -n "$pw" ] && hdrs+=(-H "X-Share-Password: $pw")
+  name=$(basename "$file"); name=${name// /_}
+  curl --fail-with-body -sS -T "$file" "${hdrs[@]}" "$TMPSHARE_URL/u/${name}${q}"
 }
 
 tmpshare-rev() {
-  curl -T "$2" -H "X-Auth-Token: $TMPSHARE_TOKEN" \
-    "$TMPSHARE_URL/u/$1/$(basename "$2")"
+  local raw=0 key file name q=""
+  if [ "${1:-}" = "-r" ] || [ "${1:-}" = "--raw" ]; then raw=1; shift; fi
+  key="${1:?usage: tmpshare-rev [-r] <key> <file>}"
+  file="${2:?usage: tmpshare-rev [-r] <key> <file>}"
+  if [ ! -f "$file" ]; then
+    printf 'tmpshare-rev: file not found: %s\n' "$file" >&2
+    return 1
+  fi
+  case "$file" in
+    *.zip|*.ZIP) if [ "$raw" -eq 0 ]; then q="?unpack=1"; else q="?unpack=0"; fi ;;
+  esac
+  name=$(basename "$file"); name=${name// /_}
+  curl --fail-with-body -sS -T "$file" -H "X-Auth-Token: $TMPSHARE_TOKEN" \
+    "$TMPSHARE_URL/u/${key}/${name}${q}"
+}
+
+tmpshare-set() {
+  local key="${1:?usage: tmpshare-set <key> [-e dur] [-v vis] [-p pass|--no-password] [-w|--ro]}"
+  shift
+  local exp="" vis="" pw="" has_pw=0 ch="" esc
+  local -a fields=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -e|--expires) exp="${2:?missing value for $1}"; shift 2 ;;
+      -v|--visibility) vis="${2:?missing value for $1}"; shift 2 ;;
+      --public|--users|--private) vis="${1#--}"; shift ;;
+      -p|--password) pw="${2:?missing value for $1}"; has_pw=1; shift 2 ;;
+      --no-password) pw=""; has_pw=1; shift ;;
+      -w|--rw) ch="rw"; shift ;;
+      --ro) ch="ro"; shift ;;
+      *) printf 'tmpshare-set: unknown option: %s\n' "$1" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$exp" ] && fields+=("\"expires\":\"$exp\"")
+  [ -n "$vis" ] && fields+=("\"visibility\":\"$vis\"")
+  [ -n "$ch" ] && fields+=("\"channel\":\"$ch\"")
+  if [ "$has_pw" -eq 1 ]; then
+    esc=${pw//\\/\\\\}; esc=${esc//\"/\\\"}
+    fields+=("\"password\":\"$esc\"")
+  fi
+  if [ "${#fields[@]}" -eq 0 ]; then
+    printf 'usage: tmpshare-set <key> [-e dur] [-v vis] [-p pass|--no-password] [-w|--ro]\n' >&2
+    return 2
+  fi
+  local IFS=,
+  curl --fail-with-body -sS -X PATCH -H "X-Auth-Token: $TMPSHARE_TOKEN" \
+    -H "Content-Type: application/json" -d "{${fields[*]}}" \
+    "$TMPSHARE_URL/api/$key"
+}
+
+tmpshare-rm() {
+  curl --fail-with-body -sS -X DELETE -H "X-Auth-Token: $TMPSHARE_TOKEN" \
+    "$TMPSHARE_URL/api/${1:?usage: tmpshare-rm <key>}"
 }
 ```
 
-Share a file and push a new revision to the same key:
+`tmpshare` unpacks `.zip` archives into static sites by default (`-r` keeps the raw `.zip` download) and prompts for a retention duration (`1h`, `24h`, `7d`, `30d`, or a custom value) when none is passed:
 
 ```sh
-tmpshare report.html                  # returns key, rev=1, url, url_named, channel_url
-tmpshare-rev <key> report.html        # replaces the payload in place and increments rev
+tmpshare site.zip
+tmpshare -w --public site.zip 14d
+tmpshare -r archive.zip 24h
+tmpshare-rev <key> site.zip
+tmpshare-set <key> -e 30d -p secret --public
+tmpshare-rm <key>
 ```
 
 ## Upload options and unpacked zip sites

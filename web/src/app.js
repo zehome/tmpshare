@@ -11,6 +11,144 @@ const CHUNK = 64 * 1024 * 1024;
 const TOAST_MS = 2800;
 
 const EXPIRY_PRESETS = ['1h', '24h', '7d', '30d'];
+
+function parseDurationSecs(s) {
+  const m = /^(\d+)(m|h|d)$/.exec(s || '');
+  if (!m) return 0;
+  const mul = m[2] === 'd' ? 86400 : m[2] === 'h' ? 3600 : 60;
+  return Number(m[1]) * mul;
+}
+
+function buildExpiryPresets(maxExp) {
+  const maxSecs = parseDurationSecs(maxExp);
+  if (!maxSecs) return EXPIRY_PRESETS;
+  const list = EXPIRY_PRESETS.filter(p => parseDurationSecs(p) <= maxSecs);
+  if (maxExp && !list.includes(maxExp)) list.push(maxExp);
+  return list.length > 0 ? list : [maxExp];
+}
+
+function buildShellSnippet(origin, defaultExp, presets) {
+  const def = defaultExp || '7d';
+  const menu = presets.map((p, i) => `${i + 1}) ${p}`).join('  ');
+  const cases = presets.map((p, i) => `        ${i + 1}) exp="${p}" ;;`).join('\n');
+  return [
+    `export TMPSHARE_URL="${origin}"`,
+    `export TMPSHARE_TOKEN="…"`,
+    ``,
+    `tmpshare() {`,
+    `  local file="" exp="" vis="" pw="" ch="" raw=0 q name`,
+    `  local -a hdrs=(-H "X-Auth-Token: $TMPSHARE_TOKEN")`,
+    `  while [ $# -gt 0 ]; do`,
+    `    case "$1" in`,
+    `      -e|--expires) exp="\${2:?missing value for $1}"; shift 2 ;;`,
+    `      -v|--visibility) vis="\${2:?missing value for $1}"; shift 2 ;;`,
+    `      --public|--users|--private) vis="\${1#--}"; shift ;;`,
+    `      -p|--password) pw="\${2:?missing value for $1}"; shift 2 ;;`,
+    `      -w|--rw) ch="rw"; shift ;;`,
+    `      -r|--raw) raw=1; shift ;;`,
+    `      -h|--help)`,
+    `        printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\\n' >&2`,
+    `        return 0 ;;`,
+    `      --) shift; break ;;`,
+    `      -*) printf 'tmpshare: unknown option: %s\\n' "$1" >&2; return 2 ;;`,
+    `      *)`,
+    `        if [ -z "$file" ]; then file="$1"`,
+    `        elif [ -z "$exp" ]; then exp="$1"`,
+    `        else printf 'tmpshare: unexpected argument: %s\\n' "$1" >&2; return 2`,
+    `        fi`,
+    `        shift ;;`,
+    `    esac`,
+    `  done`,
+    `  [ -z "$file" ] && [ $# -gt 0 ] && { file="$1"; shift; }`,
+    `  [ -z "$exp" ] && [ $# -gt 0 ] && exp="$1"`,
+    `  if [ -z "$file" ]; then`,
+    `    printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\\n' >&2`,
+    `    return 2`,
+    `  fi`,
+    `  if [ ! -f "$file" ]; then`,
+    `    printf 'tmpshare: file not found: %s\\n' "$file" >&2`,
+    `    return 1`,
+    `  fi`,
+    `  if [ -z "$exp" ]; then`,
+    `    if [ -t 0 ]; then`,
+    `      printf 'Retention — ${menu}  or custom [${def}]: ' >&2`,
+    `      read -r exp || return 1`,
+    `      case "$exp" in`,
+    `        "") exp="${def}" ;;`,
+    cases,
+    `      esac`,
+    `    else`,
+    `      exp="${def}"`,
+    `    fi`,
+    `  fi`,
+    `  q="?expires=$exp"`,
+    `  case "$file" in`,
+    `    *.zip|*.ZIP) [ "$raw" -eq 0 ] && q="\${q}&unpack=1" ;;`,
+    `  esac`,
+    `  [ -n "$vis" ] && q="\${q}&visibility=$vis"`,
+    `  [ -n "$ch" ] && q="\${q}&channel=$ch"`,
+    `  [ -n "$pw" ] && hdrs+=(-H "X-Share-Password: $pw")`,
+    `  name=$(basename "$file"); name=\${name// /_}`,
+    `  curl --fail-with-body -sS -T "$file" "\${hdrs[@]}" "\${TMPSHARE_URL:-${origin}}/u/\${name}\${q}"`,
+    `}`,
+    ``,
+    `tmpshare-rev() {`,
+    `  local raw=0 key file name q=""`,
+    `  if [ "\${1:-}" = "-r" ] || [ "\${1:-}" = "--raw" ]; then raw=1; shift; fi`,
+    `  key="\${1:?usage: tmpshare-rev [-r] <key> <file>}"`,
+    `  file="\${2:?usage: tmpshare-rev [-r] <key> <file>}"`,
+    `  if [ ! -f "$file" ]; then`,
+    `    printf 'tmpshare-rev: file not found: %s\\n' "$file" >&2`,
+    `    return 1`,
+    `  fi`,
+    `  case "$file" in`,
+    `    *.zip|*.ZIP) if [ "$raw" -eq 0 ]; then q="?unpack=1"; else q="?unpack=0"; fi ;;`,
+    `  esac`,
+    `  name=$(basename "$file"); name=\${name// /_}`,
+    `  curl --fail-with-body -sS -T "$file" -H "X-Auth-Token: $TMPSHARE_TOKEN" \\`,
+    `    "\${TMPSHARE_URL:-${origin}}/u/\${key}/\${name}\${q}"`,
+    `}`,
+    ``,
+    `tmpshare-set() {`,
+    `  local key="\${1:?usage: tmpshare-set <key> [-e dur] [-v vis] [-p pass|--no-password] [-w|--ro]}"`,
+    `  shift`,
+    `  local exp="" vis="" pw="" has_pw=0 ch="" esc`,
+    `  local -a fields=()`,
+    `  while [ $# -gt 0 ]; do`,
+    `    case "$1" in`,
+    `      -e|--expires) exp="\${2:?missing value for $1}"; shift 2 ;;`,
+    `      -v|--visibility) vis="\${2:?missing value for $1}"; shift 2 ;;`,
+    `      --public|--users|--private) vis="\${1#--}"; shift ;;`,
+    `      -p|--password) pw="\${2:?missing value for $1}"; has_pw=1; shift 2 ;;`,
+    `      --no-password) pw=""; has_pw=1; shift ;;`,
+    `      -w|--rw) ch="rw"; shift ;;`,
+    `      --ro) ch="ro"; shift ;;`,
+    `      *) printf 'tmpshare-set: unknown option: %s\\n' "$1" >&2; return 2 ;;`,
+    `    esac`,
+    `  done`,
+    `  [ -n "$exp" ] && fields+=("\\"expires\\":\\"$exp\\"")`,
+    `  [ -n "$vis" ] && fields+=("\\"visibility\\":\\"$vis\\"")`,
+    `  [ -n "$ch" ] && fields+=("\\"channel\\":\\"$ch\\"")`,
+    `  if [ "$has_pw" -eq 1 ]; then`,
+    `    esc=\${pw//\\\\/\\\\\\\\}; esc=\${esc//\\"/\\\\\\"}`,
+    `    fields+=("\\"password\\":\\"$esc\\"")`,
+    `  fi`,
+    `  if [ "\${#fields[@]}" -eq 0 ]; then`,
+    `    printf 'usage: tmpshare-set <key> [-e dur] [-v vis] [-p pass|--no-password] [-w|--ro]\\n' >&2`,
+    `    return 2`,
+    `  fi`,
+    `  local IFS=,`,
+    `  curl --fail-with-body -sS -X PATCH -H "X-Auth-Token: $TMPSHARE_TOKEN" \\`,
+    `    -H "Content-Type: application/json" -d "{\${fields[*]}}" \\`,
+    `    "\${TMPSHARE_URL:-${origin}}/api/$key"`,
+    `}`,
+    ``,
+    `tmpshare-rm() {`,
+    `  curl --fail-with-body -sS -X DELETE -H "X-Auth-Token: $TMPSHARE_TOKEN" \\`,
+    `    "\${TMPSHARE_URL:-${origin}}/api/\${1:?usage: tmpshare-rm <key>}"`,
+    `}`,
+  ].join('\n');
+}
 const VISIBILITIES = [
   ['public', 'Public · lien'],
   ['users', 'Utilisateurs SSO'],
@@ -168,6 +306,8 @@ function App() {
   const [draftToken, setDraftToken] = useState('');
 
   const [expires, setExpires] = useState('7d');
+  const [defaultExpires, setDefaultExpires] = useState('7d');
+  const [maxExpires, setMaxExpires] = useState('30d');
   const [visibility, setVisibility] = useState('public');
   const [password, setPassword] = useState('');
   const [unpackZip, setUnpackZip] = useState(true);
@@ -239,7 +379,11 @@ function App() {
     setUser(data.user || '');
     setIsAdmin(!!data.admin);
     setVisibility(data.default_visibility || 'public');
-    if (data.default_expires) setExpires(data.default_expires);
+    if (data.default_expires) {
+      setExpires(data.default_expires);
+      setDefaultExpires(data.default_expires);
+    }
+    if (data.max_expires) setMaxExpires(data.max_expires);
     setAuthMode('authed');
   };
 
@@ -540,6 +684,8 @@ function App() {
   });
 
   const origin = location.origin;
+  const expiryPresets = buildExpiryPresets(maxExpires);
+  const shellSnippet = buildShellSnippet(origin, defaultExpires, expiryPresets);
 
   return html`
     <${Topbar}
@@ -564,33 +710,41 @@ function App() {
       ${cliOpen && html`
         <section class="cli-drawer" aria-label="Commandes CLI">
           <div class="cli-drawer-head">
-            <h2>Commandes <code>curl</code></h2>
+            <h2>Fonctions shell (<code>~/.bashrc</code> / <code>~/.zshrc</code>) & CLI</h2>
             <button type="button" class="shell-btn" onClick=${() => setCliOpen(false)}>Fermer</button>
+          </div>
+          <div class="cli-block" style="margin-bottom:12px;">
+            <div class="cli-block-head">
+              <span>Fonctions <code>tmpshare</code>, <code>tmpshare-rev</code>, <code>tmpshare-set</code> et <code>tmpshare-rm</code> (<code>.zip</code> décompressé par défaut, choix de rétention si omise)</span>
+              <button type="button" class="shell-btn"
+                onClick=${() => copyText(shellSnippet, 'Snippet shell copié')}>Copier le snippet</button>
+            </div>
+            <pre style="max-height:220px;overflow-y:auto;">${shellSnippet}</pre>
           </div>
           <div class="cli-grid">
             <div class="cli-block">
               <div class="cli-block-head">
-                <span>Publier un site .zip avec canal</span>
+                <span>Publier un fichier ou un site .zip</span>
                 <button type="button" class="shell-btn"
-                  onClick=${() => copyText(`curl -T doc.zip -H "X-Auth-Token: $TMPSHARE_TOKEN" "${origin}/u/doc.zip?unpack=1&channel=rw"`, 'Commande copiée')}>Copier</button>
+                  onClick=${() => copyText('tmpshare -w --public doc.zip 14d', 'Commande copiée')}>Copier</button>
               </div>
-              <pre>${`curl -T doc.zip -H "X-Auth-Token: $TMPSHARE_TOKEN" \\\n  "${origin}/u/doc.zip?unpack=1&channel=rw"`}</pre>
+              <pre>${'tmpshare doc.zip\ntmpshare -w --public doc.zip 14d\ntmpshare -r archive.zip 24h'}</pre>
             </div>
             <div class="cli-block">
               <div class="cli-block-head">
                 <span>Pousser une révision sur la même clé</span>
                 <button type="button" class="shell-btn"
-                  onClick=${() => copyText(`curl -T doc.zip -H "X-Auth-Token: $TMPSHARE_TOKEN" "${origin}/u/<key>/doc.zip"`, 'Commande copiée')}>Copier</button>
+                  onClick=${() => copyText('tmpshare-rev <key> doc.zip', 'Commande copiée')}>Copier</button>
               </div>
-              <pre>${`curl -T doc.zip -H "X-Auth-Token: $TMPSHARE_TOKEN" \\\n  "${origin}/u/<key>/doc.zip"`}</pre>
+              <pre>${'tmpshare-rev <key> doc.zip\ntmpshare-rev -r <key> archive.zip'}</pre>
             </div>
             <div class="cli-block">
               <div class="cli-block-head">
-                <span>Modifier accès, mot de passe ou bail</span>
+                <span>Modifier accès, mot de passe, bail ou supprimer</span>
                 <button type="button" class="shell-btn"
-                  onClick=${() => copyText(`curl -X PATCH -H "X-Auth-Token: $TMPSHARE_TOKEN" -H "Content-Type: application/json" -d '{"expires":"14d","password":"…"}' "${origin}/api/<key>"`, 'Commande copiée')}>Copier</button>
+                  onClick=${() => copyText('tmpshare-set <key> -e 14d -p secret --public', 'Commande copiée')}>Copier</button>
               </div>
-              <pre>${`curl -X PATCH -H "X-Auth-Token: $TMPSHARE_TOKEN" \\\n  -d '{"expires":"14d","password":"…"}' \\\n  "${origin}/api/<key>"`}</pre>
+              <pre>${'tmpshare-set <key> -e 14d -p secret --public\ntmpshare-rm <key>'}</pre>
             </div>
           </div>
         </section>
@@ -626,9 +780,9 @@ function App() {
             <span class="setting-label">Expiration</span>
             <div class="expiry-controls">
               <div class="segmented" role="group" aria-label="Durée d'expiration">
-                ${EXPIRY_PRESETS.map(p => html`
+                ${expiryPresets.map(p => html`
                   <button type="button" class=${expires === p ? 'is-active' : ''} onClick=${() => setExpires(p)}>
-                    ${p.replace('d', ' j').replace('h', ' h')}
+                    ${p.replace('d', ' j').replace('h', ' h').replace('m', ' min')}
                   </button>
                 `)}
               </div>
@@ -758,19 +912,19 @@ function App() {
         <section class="empty-panel" aria-label="Aucun partage actif">
           <div>
             <h3>Aucun fichier partagé pour le moment</h3>
-            <p>Glissez un fichier ou une archive <code>.zip</code> ci-dessus pour obtenir un lien immédiat, ou ajoutez ces fonctions dans votre <code>~/.bashrc</code>.</p>
+            <p>Glissez un fichier ou une archive <code>.zip</code> ci-dessus pour obtenir un lien immédiat, ou ajoutez ces fonctions dans votre <code>~/.bashrc</code> ou <code>~/.zshrc</code>.</p>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button type="button" class="btn btn-primary btn-sm" onClick=${() => fileInputRef.current && fileInputRef.current.click()}>
                 Choisir un fichier…
               </button>
               <button type="button" class="btn btn-secondary btn-sm"
-                onClick=${() => copyText(`tmpshare() {\n  curl -T "$1" -H "X-Auth-Token: $TMPSHARE_TOKEN" "${origin}/u/$(basename "$1")"\n}`, 'Fonction shell copiée')}>
-                Copier la fonction shell
+                onClick=${() => copyText(shellSnippet, 'Snippet shell copié')}>
+                Copier le snippet shell
               </button>
             </div>
           </div>
           <div>
-            <pre class="code-snippet">${`tmpshare() {\n  curl -T "$1" -H "X-Auth-Token: $TMPSHARE_TOKEN" \\\n    "${origin}/u/$(basename "$1")"\n}\n\ntmpshare-rev() {\n  curl -T "$2" -H "X-Auth-Token: $TMPSHARE_TOKEN" \\\n    "${origin}/u/$1/$(basename "$2")"\n}`}</pre>
+            <pre class="code-snippet" style="max-height:240px;overflow-y:auto;">${shellSnippet}</pre>
           </div>
         </section>
       ` : filteredFiles.length === 0 ? html`
