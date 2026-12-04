@@ -36,7 +36,7 @@ function buildShellSnippet(origin, defaultExp, presets) {
     `export TMPSHARE_TOKEN="…"`,
     ``,
     `tmpshare() {`,
-    `  local file="" exp="" vis="" pw="" ch="" raw=0 q name`,
+    `  local file="" exp="" vis="" pw="" ch="" unpack="" q name`,
     `  local -a hdrs=(-H "X-Auth-Token: $TMPSHARE_TOKEN")`,
     `  while [ $# -gt 0 ]; do`,
     `    case "$1" in`,
@@ -45,9 +45,10 @@ function buildShellSnippet(origin, defaultExp, presets) {
     `      --public|--users|--private) vis="\${1#--}"; shift ;;`,
     `      -p|--password) pw="\${2:?missing value for $1}"; shift 2 ;;`,
     `      -w|--rw) ch="rw"; shift ;;`,
-    `      -r|--raw) raw=1; shift ;;`,
+    `      -u|--unpack) unpack=1; shift ;;`,
+    `      -r|--raw) unpack=0; shift ;;`,
     `      -h|--help)`,
-    `        printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\\n' >&2`,
+    `        printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-u|-r] <file> [dur]\\n' >&2`,
     `        return 0 ;;`,
     `      --) shift; break ;;`,
     `      -*) printf 'tmpshare: unknown option: %s\\n' "$1" >&2; return 2 ;;`,
@@ -62,7 +63,7 @@ function buildShellSnippet(origin, defaultExp, presets) {
     `  [ -z "$file" ] && [ $# -gt 0 ] && { file="$1"; shift; }`,
     `  [ -z "$exp" ] && [ $# -gt 0 ] && exp="$1"`,
     `  if [ -z "$file" ]; then`,
-    `    printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\\n' >&2`,
+    `    printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-u|-r] <file> [dur]\\n' >&2`,
     `    return 2`,
     `  fi`,
     `  if [ ! -f "$file" ]; then`,
@@ -83,7 +84,7 @@ function buildShellSnippet(origin, defaultExp, presets) {
     `  fi`,
     `  q="?expires=$exp"`,
     `  case "$file" in`,
-    `    *.zip|*.ZIP) [ "$raw" -eq 0 ] && q="\${q}&unpack=1" ;;`,
+    `    *.zip|*.ZIP) [ -n "$unpack" ] && q="\${q}&unpack=$unpack" ;;`,
     `  esac`,
     `  [ -n "$vis" ] && q="\${q}&visibility=$vis"`,
     `  [ -n "$ch" ] && q="\${q}&channel=$ch"`,
@@ -93,16 +94,16 @@ function buildShellSnippet(origin, defaultExp, presets) {
     `}`,
     ``,
     `tmpshare-rev() {`,
-    `  local raw=0 key file name q=""`,
-    `  if [ "\${1:-}" = "-r" ] || [ "\${1:-}" = "--raw" ]; then raw=1; shift; fi`,
-    `  key="\${1:?usage: tmpshare-rev [-r] <key> <file>}"`,
-    `  file="\${2:?usage: tmpshare-rev [-r] <key> <file>}"`,
+    `  local unpack="" key file name q=""`,
+    `  case "\${1:-}" in -u|--unpack) unpack=1; shift ;; -r|--raw) unpack=0; shift ;; esac`,
+    `  key="\${1:?usage: tmpshare-rev [-u|-r] <key> <file>}"`,
+    `  file="\${2:?usage: tmpshare-rev [-u|-r] <key> <file>}"`,
     `  if [ ! -f "$file" ]; then`,
     `    printf 'tmpshare-rev: file not found: %s\\n' "$file" >&2`,
     `    return 1`,
     `  fi`,
     `  case "$file" in`,
-    `    *.zip|*.ZIP) if [ "$raw" -eq 0 ]; then q="?unpack=1"; else q="?unpack=0"; fi ;;`,
+    `    *.zip|*.ZIP) [ -n "$unpack" ] && q="?unpack=$unpack" ;;`,
     `  esac`,
     `  name=$(basename "$file"); name=\${name// /_}`,
     `  curl --fail-with-body -sS -T "$file" -H "X-Auth-Token: $TMPSHARE_TOKEN" \\`,
@@ -310,7 +311,7 @@ function App() {
   const [maxExpires, setMaxExpires] = useState('30d');
   const [visibility, setVisibility] = useState('public');
   const [password, setPassword] = useState('');
-  const [unpackZip, setUnpackZip] = useState(true);
+  const [unpackZip, setUnpackZip] = useState(false);
   const [channelRW, setChannelRW] = useState(false);
 
   const [uploads, setUploads] = useState([]);
@@ -813,7 +814,7 @@ function App() {
             <div class="toggle-checks">
               <label class="check-pill">
                 <input type="checkbox" checked=${unpackZip} onChange=${e => setUnpackZip(e.target.checked)} />
-                <span>Servir les <code>.zip</code> en site</span>
+                <span>Servir tout <code>.zip</code> en site</span>
               </label>
               <label class="check-pill">
                 <input type="checkbox" checked=${channelRW} onChange=${e => setChannelRW(e.target.checked)} />

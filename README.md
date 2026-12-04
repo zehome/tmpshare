@@ -22,7 +22,7 @@ export TMPSHARE_URL="https://tmpshare.example.com"
 export TMPSHARE_TOKEN="…"
 
 tmpshare() {
-  local file="" exp="" vis="" pw="" ch="" raw=0 q name
+  local file="" exp="" vis="" pw="" ch="" unpack="" q name
   local -a hdrs=(-H "X-Auth-Token: $TMPSHARE_TOKEN")
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -31,9 +31,10 @@ tmpshare() {
       --public|--users|--private) vis="${1#--}"; shift ;;
       -p|--password) pw="${2:?missing value for $1}"; shift 2 ;;
       -w|--rw) ch="rw"; shift ;;
-      -r|--raw) raw=1; shift ;;
+      -u|--unpack) unpack=1; shift ;;
+      -r|--raw) unpack=0; shift ;;
       -h|--help)
-        printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\n' >&2
+        printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-u|-r] <file> [dur]\n' >&2
         return 0 ;;
       --) shift; break ;;
       -*) printf 'tmpshare: unknown option: %s\n' "$1" >&2; return 2 ;;
@@ -48,7 +49,7 @@ tmpshare() {
   [ -z "$file" ] && [ $# -gt 0 ] && { file="$1"; shift; }
   [ -z "$exp" ] && [ $# -gt 0 ] && exp="$1"
   if [ -z "$file" ]; then
-    printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-r] <file> [dur]\n' >&2
+    printf 'usage: tmpshare [-e dur] [-v public|users|private] [-p pass] [-w] [-u|-r] <file> [dur]\n' >&2
     return 2
   fi
   if [ ! -f "$file" ]; then
@@ -72,7 +73,7 @@ tmpshare() {
   fi
   q="?expires=$exp"
   case "$file" in
-    *.zip|*.ZIP) [ "$raw" -eq 0 ] && q="${q}&unpack=1" ;;
+    *.zip|*.ZIP) [ -n "$unpack" ] && q="${q}&unpack=$unpack" ;;
   esac
   [ -n "$vis" ] && q="${q}&visibility=$vis"
   [ -n "$ch" ] && q="${q}&channel=$ch"
@@ -82,16 +83,16 @@ tmpshare() {
 }
 
 tmpshare-rev() {
-  local raw=0 key file name q=""
-  if [ "${1:-}" = "-r" ] || [ "${1:-}" = "--raw" ]; then raw=1; shift; fi
-  key="${1:?usage: tmpshare-rev [-r] <key> <file>}"
-  file="${2:?usage: tmpshare-rev [-r] <key> <file>}"
+  local unpack="" key file name q=""
+  case "${1:-}" in -u|--unpack) unpack=1; shift ;; -r|--raw) unpack=0; shift ;; esac
+  key="${1:?usage: tmpshare-rev [-u|-r] <key> <file>}"
+  file="${2:?usage: tmpshare-rev [-u|-r] <key> <file>}"
   if [ ! -f "$file" ]; then
     printf 'tmpshare-rev: file not found: %s\n' "$file" >&2
     return 1
   fi
   case "$file" in
-    *.zip|*.ZIP) if [ "$raw" -eq 0 ]; then q="?unpack=1"; else q="?unpack=0"; fi ;;
+    *.zip|*.ZIP) [ -n "$unpack" ] && q="?unpack=$unpack" ;;
   esac
   name=$(basename "$file"); name=${name// /_}
   curl --fail-with-body -sS -T "$file" -H "X-Auth-Token: $TMPSHARE_TOKEN" \
@@ -138,12 +139,12 @@ tmpshare-rm() {
 }
 ```
 
-`tmpshare` unpacks `.zip` archives into static sites by default (`-r` keeps the raw `.zip` download) and prompts for a retention duration (`1h`, `24h`, `7d`, `30d`, or a custom value) when none is passed:
+`tmpshare` prompts for a retention duration (`1h`, `24h`, `7d`, `30d`, or a custom value) when none is passed. A `.zip` built by `bm-md2html` is served as a static site. Another `.zip` stays a file to download. `-u` serves any `.zip` as a site, and `-r` keeps any `.zip` as a file:
 
 ```sh
-tmpshare site.zip
-tmpshare -w --public site.zip 14d
-tmpshare -r archive.zip 24h
+tmpshare docs.zip
+tmpshare -u -w --public site.zip 14d
+tmpshare archive.zip 24h
 tmpshare-rev <key> site.zip
 tmpshare-set <key> -e 30d -p secret --public
 tmpshare-rm <key>
@@ -158,7 +159,7 @@ Query parameters on `PUT /u/<name>`, form fields on `POST /`, and `tus` upload m
 | `expires` | `30m`, `24h`, `7d`… | `DEFAULT_EXPIRES` (`168h`) | expiration lease capped at `MAX_EXPIRES` (`30d`) |
 | `visibility` | `public`, `users`, `private` | `users` with OIDC, else `public` | who can access the share before any password check |
 | `password` | string (or `X-Share-Password` header) | — | requires password unlock in addition to `visibility` |
-| `unpack` | `1` or `true` | `false` | extracts a `.zip` archive and serves its pages inline under `/<key>/` |
+| `unpack` | `1` or `true`, `0` or `false` | `true` for a `bm-md2html` zip, else `false` | extracts a `.zip` archive and serves its pages inline under `/<key>/` |
 | `channel` | `ro`, `rw` | `ro` | `rw` lets readers write companion files under `/ch/<key>/data/` |
 | `replace` | existing `<key>` | — | updates `<key>` in place and increments `rev` |
 
@@ -170,6 +171,8 @@ curl -T review.zip -H "X-Auth-Token: $TMPSHARE_TOKEN" \
 ```
 
 When every file in the archive sits under a single top-level directory, `tmpshare` strips that directory automatically. `GET /<key>?download=1` still downloads the original `.zip` file.
+
+The site opens on `index.html` at its root, else on the first page of its root in alphabetical order. A `bm-md2html` zip names its first page in the zip comment, and the site opens on this page.
 
 ## Edit access, password and expiration
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -76,6 +78,27 @@ func maxUnpackedBytes() int64 {
 	return defaultMaxUnpackedSize
 }
 
+// md2htmlEntry returns the page that a bm-md2html archive names in its comment, or "" for another archive.
+func md2htmlEntry(comment string) string {
+	var c struct {
+		Generator string `json:"generator"`
+		Entry     string `json:"entry"`
+	}
+	if json.Unmarshal([]byte(comment), &c) != nil || c.Generator != "bm-md2html" {
+		return ""
+	}
+	return c.Entry
+}
+
+func isMd2htmlZip(zipPath string) bool {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	return md2htmlEntry(zr.Comment) != ""
+}
+
 func extractZipToTempDir(zipPath string) (tmpDir, entryFile string, err error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -109,6 +132,10 @@ func extractZipToTempDir(zipPath string) (tmpDir, entryFile string, err error) {
 	}
 	if len(members) == 0 {
 		return "", "", errors.New("zip archive contains no regular files")
+	}
+	md2htmlIdx := -1
+	if entry := md2htmlEntry(zr.Comment); entry != "" {
+		md2htmlIdx = slices.IndexFunc(members, func(m zipMember) bool { return m.rel == path.Clean(entry) })
 	}
 
 	commonRoot := ""
@@ -193,8 +220,11 @@ func extractZipToTempDir(zipPath string) (tmpDir, entryFile string, err error) {
 
 	sort.Strings(rootHTML)
 	sort.Strings(allHTML)
+	if md2htmlIdx >= 0 {
+		entryFile = members[md2htmlIdx].rel
+	}
 	for _, h := range rootHTML {
-		if strings.EqualFold(h, "index.html") {
+		if entryFile == "" && strings.EqualFold(h, "index.html") {
 			entryFile = h
 			break
 		}

@@ -428,10 +428,13 @@ func TestClientAddrAndLogSanitization(t *testing.T) {
 	}
 }
 
-func buildTestZip(t *testing.T, files map[string]string) []byte {
+func buildTestZip(t *testing.T, files map[string]string, comment string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
+	if err := zw.SetComment(comment); err != nil {
+		t.Fatal(err)
+	}
 	for name, content := range files {
 		w, err := zw.Create(name)
 		if err != nil {
@@ -567,7 +570,7 @@ func TestZipUnpackStripRootAndDownloadRaw(t *testing.T) {
 		"bundle-root/guide.html":         "<!doctype html><title>Guide</title>",
 		"bundle-root/mockups/login.html": "<!doctype html><title>Login</title>",
 		"bundle-root/mockups/app.css":    "body { margin: 0; }",
-	})
+	}, "")
 	putZip := sessionReq(t, http.MethodPut, env.srv.URL+"/u/bundle.zip?unpack=1&visibility=public", env.alice, bytes.NewReader(archive))
 	resZip, err := http.DefaultClient.Do(putZip)
 	if err != nil {
@@ -615,7 +618,7 @@ func TestZipUnpackStripRootAndDownloadRaw(t *testing.T) {
 		t.Fatalf("unexpected raw zip download status=%d disp=%q len=%d", resRaw.StatusCode, resRaw.Header.Get("Content-Disposition"), len(rawBytes))
 	}
 
-	badZip := buildTestZip(t, map[string]string{"../escape.txt": "nope"})
+	badZip := buildTestZip(t, map[string]string{"../escape.txt": "nope"}, "")
 	resBad, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/u/bad.zip?unpack=1", env.alice, bytes.NewReader(badZip)))
 	if err != nil {
 		t.Fatal(err)
@@ -623,6 +626,49 @@ func TestZipUnpackStripRootAndDownloadRaw(t *testing.T) {
 	_ = resBad.Body.Close()
 	if resBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unsafe zip got %d, want 400", resBad.StatusCode)
+	}
+}
+
+func TestMd2htmlZipUnpacksByDefault(t *testing.T) {
+	env := setupTestServer(t)
+	upload := func(name, query string, archive []byte) uploadResponse {
+		t.Helper()
+		res, err := http.DefaultClient.Do(sessionReq(t, http.MethodPut, env.srv.URL+"/u/"+name+query, env.alice, bytes.NewReader(archive)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var up uploadResponse
+		if err := json.NewDecoder(res.Body).Decode(&up); err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("upload %s%s: status=%d err=%v", name, query, res.StatusCode, err)
+		}
+		return up
+	}
+	pages := map[string]string{
+		"doc/doc.html":        "<!doctype html><title>Doc</title>",
+		"doc/doc-allege.html": "<!doctype html><title>Allege</title>",
+	}
+	md2html := buildTestZip(t, pages, `{"generator":"bm-md2html","entry":"doc/doc.html"}`)
+
+	up := upload("doc.zip", "?visibility=public", md2html)
+	if !up.Unpack || !strings.HasSuffix(up.URLNamed, "/"+up.Key+"/doc.html") {
+		t.Fatalf("bm-md2html zip: unpack=%v url_named=%q", up.Unpack, up.URLNamed)
+	}
+	res, err := http.Get(env.srv.URL + "/" + up.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if !strings.Contains(string(body), "<title>Doc</title>") {
+		t.Fatalf("bm-md2html zip entry: status=%d body=%q", res.StatusCode, string(body))
+	}
+
+	if up := upload("doc.zip", "?unpack=0", md2html); up.Unpack {
+		t.Fatal("unpack=0 unpacked a bm-md2html zip")
+	}
+	if up := upload("other.zip", "", buildTestZip(t, pages, "")); up.Unpack {
+		t.Fatal("a zip without the bm-md2html comment was unpacked without unpack=1")
 	}
 }
 

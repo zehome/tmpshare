@@ -936,7 +936,7 @@ func finalizeUploadedFile(tmpPath string, size int64, who identity, authenticate
 	}
 
 	wantUnpack := v.unpack
-	if !v.hasUnpack && isReplace && existing.Unpack && strings.HasSuffix(strings.ToLower(name), ".zip") {
+	if !v.hasUnpack && strings.HasSuffix(strings.ToLower(name), ".zip") && (isReplace && existing.Unpack || isMd2htmlZip(tmpPath)) {
 		wantUnpack = true
 	}
 
